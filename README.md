@@ -72,7 +72,7 @@ Made for Blender 4.1 and newer, tested on 5.0 and 5.3.1.
 **Selection Tool**
 - On an unmerged model a part can be made of loose faces and get selected only partly, so use the Merge Tool first
 - With only Vertex or Edge on, Blender also fills faces whose corners or edges are all selected
-- Parts with a different face layout may be skipped or matched slightly off. The number of skipped parts is shown at the bottom
+- Complex parts may still be skipped or matched slightly off. The number of skipped parts is shown at the bottom
 
 ## License
 

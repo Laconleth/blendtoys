@@ -4,7 +4,7 @@
 bl_info = {
     "name": "BlendToys by @laconleth",
     "author": "@laconleth",
-    "version": (2, 1, 0),
+    "version": (2, 1, 1),
     "blender": (4, 1, 0),
     "location": "3D Viewport > Sidebar (N) > BlendToys",
     "description": "Modelling tools: merge without breaking the shading, select similar parts",
@@ -21,7 +21,7 @@ import bpy.utils.previews
 import gpu
 import numpy as np
 from bpy.props import BoolProperty, FloatProperty
-from mathutils import Matrix, kdtree
+from mathutils import Matrix, bvhtree, kdtree
 
 GITHUB_URL = "https://github.com/Laconleth"
 LINK_TEXT = "@laconleth"
@@ -360,8 +360,11 @@ class MESH_OT_blendtoys_merge(bpy.types.Operator):
 def find_parts(bm, uv_layer):
     """Yüzleri parçalara ayır. uv_layer verilirse UV'si kopuk yerler de ayrı parça sayılır."""
     todo = {f for f in bm.faces if not f.hide}
-    while todo:
-        stack = [todo.pop()]
+    for first in bm.faces:  # sırası hep aynı olsun ki tekrar çalışınca seçim yer değiştirmesin
+        if first not in todo:
+            continue
+        todo.remove(first)
+        stack = [first]
         part = []
         while stack:
             face = stack.pop()
@@ -393,20 +396,65 @@ def part_spread(faces, matrix):
     return np.sqrt(np.clip(values, 0, None))
 
 
+def surface_of(points, polygons):
+    """Yüzeyin alanı, ortası ve üç yöndeki yayılımı. Yüzlerin nasıl bölündüğünden etkilenmez."""
+    corners, owner = [], []
+    for n, poly in enumerate(polygons):
+        for k in range(1, len(poly) - 1):
+            corners.append((poly[0], poly[k], poly[k + 1]))
+            owner.append(n)
+    tri = points[np.array(corners)]
+    owner = np.array(owner)
+    cross = np.cross(tri[:, 1] - tri[:, 0], tri[:, 2] - tri[:, 0])
+    normal = np.zeros((len(polygons), 3))
+    np.add.at(normal, owner, cross)
+    normal /= np.maximum(np.linalg.norm(normal, axis=1), 1e-20)[:, None]
+    area = (cross * normal[owner]).sum(axis=1) / 2
+    total = max(float(area.sum()), 1e-20)
+    middle = (tri.sum(axis=1) * area[:, None]).sum(axis=0) / 3 / total
+    tri = tri - middle
+    both = np.einsum("n,nki,nkj->ij", area, tri, tri)
+    summed = tri.sum(axis=1)
+    both += np.einsum("n,ni,nj->ij", area, summed, summed)
+    spread = np.sqrt(np.clip(np.linalg.eigvalsh(both / 12 / total), 0, None))
+    return total, middle, spread
+
+
 class PartShape:
     """Parçaları eşlemek için gereken bilgiler: noktalar ortalanmış ve boyları eşitlenmiş."""
 
     def __init__(self, faces, matrix):
+        by_index = lambda item: item.index
+        self.face_list = sorted(faces, key=by_index)
         self.faces = set(faces)
-        self.verts = list({v for f in faces for v in f.verts})
-        self.edges = {e for f in faces for e in f.edges}
+        self.verts = sorted({v for f in faces for v in f.verts}, key=by_index)
+        self.edges = sorted({e for f in faces for e in f.edges}, key=by_index)
         self.row = {v: i for i, v in enumerate(self.verts)}
+        self.polygons = [[self.row[v] for v in f.verts] for f in self.face_list]
         points = np.array([v.co[:] for v in self.verts]) @ matrix.T
-        points -= points.mean(axis=0)
-        self.points = points / (np.sqrt((points ** 2).sum(axis=1).mean()) or 1.0)
+        self.area, middle, self.spread = surface_of(points, self.polygons)
+        self.points = (points - middle) / (float(np.linalg.norm(self.spread)) or 1.0)
+        self.middles = np.array([self.points[poly].mean(axis=0) for poly in self.polygons])
+        self.areas = [f.calc_area() / self.area for f in self.face_list]
+        self._surface = self._cloud = None
+
+    @property
+    def surface(self):
+        if self._surface is None:
+            self._surface = bvhtree.BVHTree.FromPolygons(self.points.tolist(), self.polygons)
+        return self._surface
+
+    @property
+    def cloud(self):
+        if self._cloud is None:
+            self._cloud = kdtree.KDTree(len(self.points))
+            for n, point in enumerate(self.points):
+                self._cloud.insert(point, n)
+            self._cloud.balance()
+        return self._cloud
 
     def loops(self):
-        return (l for f in self.faces for l in f.loops)
+        return (l for f in self.face_list for l in f.loops)
 
     def ends(self, loop, flip=False):
         a, b = loop.vert, loop.link_loop_next.vert
@@ -420,12 +468,33 @@ class PartShape:
         """Kenarın iki ucu ve yüzün ortası. Yüz de lazım, yoksa kenarın öbür yanıyla karışır."""
         a, b = self.ends(loop, flip)
         middle = self.points[[self.row[v] for v in loop.face.verts]].mean(axis=0)
-        return np.concatenate((self.points[self.row[a]], self.points[self.row[b]], middle))
+        return np.array((self.points[self.row[a]], self.points[self.row[b]], middle))
 
     def across(self, loop):
         """Kenarın öbür yanındaki tek yüz. Üç yüzün birleştiği kenarda belirsiz olduğu için yok."""
         others = [l for l in loop.edge.link_loops if l != loop and l.face in self.faces]
         return others[0] if len(others) == 1 else None
+
+
+def natural_side(a, b, axes):
+    """b, a'nın düz kopyası mı yoksa aynalanmışı mı? Simetrik parçada hangi yüzün seçileceğini bu belirler."""
+    sample = a.points[::max(1, len(a.points) // 100)]
+    best, best_error = np.eye(3), math.inf
+    for mirror in (None, 0, 1, 2):
+        turn = np.eye(3)
+        if mirror is not None:
+            axis = axes[:, mirror] / (np.linalg.norm(axes[:, mirror]) or 1.0)
+            turn -= 2 * np.outer(axis, axis)
+        error = sum(b.cloud.find(point)[2] for point in sample @ turn) / len(sample)
+        if error < best_error - 0.01:
+            best, best_error = turn, error
+    return best
+
+
+def first_good(options):
+    """Sıradaki ilk iyi uyan. Eşit derecede uyanlardan hep en az döneni kalır."""
+    limit = max(2e-3, 1.5 * min(error for error, _ in options))
+    return next(o for o in options if o[0] <= limit)
 
 
 def walk_parts(a, b, start_a, start_b, flip):
@@ -459,107 +528,151 @@ def walk_parts(a, b, start_a, start_b, flip):
 
 def fit_error(a, b):
     """b noktaları a'nın üstüne döndürülünce (gerekirse aynalanınca) kalan en büyük fark."""
+    a, b = a - a.mean(axis=0), b - b.mean(axis=0)
     u, _, v = np.linalg.svd(b.T @ a)
     return float(np.sqrt((((b @ (u @ v)) - a) ** 2).sum(axis=1).max()))
 
 
-def match_by_structure(a, b):
+def match_by_structure(a, b, side):
+    """Yüzleri aynı dizilmiş parçalar. (fark, karşılıklar) döndürür."""
     kinds = {}
     for loop in a.loops():
         kinds.setdefault(a.kind(loop), []).append(loop)
     start = min(kinds.values(), key=len)[0]
-    kind, place = a.kind(start), a.place(start)
-    # En az dönen karşılık önce denensin ki simetrik parçada seçim aynı tarafta kalsın
+    kind, place = a.kind(start), a.place(start) @ side
     options = sorted(
-        ((float(((b.place(l, flip) - place) ** 2).sum()), i, l, flip)
+        ((round(float(((b.place(l, flip) - place) ** 2).sum()), 6), i, flip, l)
          for i, l in enumerate(b.loops()) for flip in (False, True) if b.kind(l, flip) == kind),
-        key=lambda o: (round(o[0], 6), o[1], o[3]))
-    best, best_error, budget = None, math.inf, max(20 * len(a.faces), 20000)
-    for _, _, loop, flip in options:
+        key=lambda o: o[:3])
+    good, budget = [], max(20 * len(a.faces), 20000)
+    for _, _, flip, loop in options:
         found, visited = walk_parts(a, b, start, loop, flip)
         budget -= visited
         if found:
             verts = found[0]
-            error = fit_error(a.points, b.points[[b.row[verts[v]] for v in a.verts]])
-            if error < best_error - 1e-4:
-                best, best_error = found, error
-            if error < 2e-3:
+            good.append((fit_error(a.points, b.points[[b.row[verts[v]] for v in a.verts]]), found))
+            if good[-1][0] < 2e-3:
                 break
         if budget < 0:
             break
-    return best
+    return first_good(good) if good else (math.inf, None)
 
 
-def match_by_position(a, b):
-    """Yüzleri farklı bölünmüş ama noktaları aynı yerde olan parçalar için."""
-    def frame(x, y, side):
+def match_by_surface(a, b, side, limit):
+    """Yüzleri farklı bölünmüş olsa da yüzeyi aynı olan parçalar. (fark, dönüş) döndürür."""
+    def frame(x, y, hand):
         x = x / np.linalg.norm(x)
         z = np.cross(x, y)
         z /= np.linalg.norm(z)
-        return np.array((x, np.cross(z, x), z * side))
+        return np.array((x, np.cross(z, x), z * hand))
+
+    def gap(points, surface, stop):
+        worst = 0.0
+        for point in points:
+            distance = surface.find_nearest(point)[3]
+            worst = max(worst, math.inf if distance is None else distance)
+            if worst > stop:
+                break
+        return worst
 
     pa, pb = a.points, b.points
     ra, rb = np.linalg.norm(pa, axis=1), np.linalg.norm(pb, axis=1)
     i = int(ra.argmax())
     j = int(np.linalg.norm(np.cross(pa, pa[i]), axis=1).argmax())
     if np.linalg.norm(np.cross(pa[i], pa[j])) < 1e-6:
-        return None
-    near = 0.02
+        return math.inf, None
+    near = max(0.02, limit)
+    aim_i, aim_j = pa[i] @ side, pa[j] @ side
     pairs = []
     for m in np.flatnonzero(np.abs(rb - ra[i]) < near):
-        gap = np.linalg.norm(pb - pb[m], axis=1) - np.linalg.norm(pa[j] - pa[i])
-        for n in np.flatnonzero((np.abs(rb - ra[j]) < near) & (np.abs(gap) < near)):
+        far = np.linalg.norm(pb - pb[m], axis=1) - np.linalg.norm(pa[j] - pa[i])
+        for n in np.flatnonzero((np.abs(rb - ra[j]) < near) & (np.abs(far) < near)):
             if np.linalg.norm(np.cross(pb[m], pb[n])) > 1e-6:
-                pairs.append((((pb[m] - pa[i]) ** 2).sum() + ((pb[n] - pa[j]) ** 2).sum(), m, n))
-    tree = kdtree.KDTree(len(pb))
-    for n, point in enumerate(pb):
-        tree.insert(point, n)
-    tree.balance()
-    best, best_error = None, 0.05
-    for _, m, n in sorted(pairs)[:60]:
-        for side in (1, -1):
-            turn = frame(pa[i], pa[j], 1).T @ frame(pb[m], pb[n], side)
-            hits, error = [], 0.0
-            for point in pa @ turn:
-                _, hit, distance = tree.find(point)
-                hits.append(hit)
-                error = max(error, distance)
-                if error >= best_error - 1e-4:
-                    break
-            else:
-                if len(set(hits)) == len(hits):
-                    best, best_error = hits, error
-        if best_error < 2e-3:
-            break
-    if best is None:
-        return None
-    verts = {v: b.verts[n] for v, n in zip(a.verts, best)}
-    by_ends = {frozenset(e.verts): e for e in b.edges}
-    by_corners = {frozenset(f.verts): f for f in b.faces}
-    pick = lambda table, item: table.get(frozenset(verts[v] for v in item.verts))
-    edges = {e: pick(by_ends, e) for e in a.edges}
-    faces = {f: pick(by_corners, f) for f in a.faces}
-    missing = [f for f, other in faces.items() if other is None]
-    if missing:  # bölünme farklı: ortasına en yakın yüzü al
-        middle = lambda part, f: part.points[[part.row[v] for v in f.verts]].mean(axis=0)
-        others = list(b.faces)
-        middles = np.array([middle(b, f) for f in others])
-        for f in missing:
-            aim = b.points[[b.row[verts[v]] for v in f.verts]].mean(axis=0)
-            faces[f] = others[int(((middles - aim) ** 2).sum(axis=1).argmin())]
-    return verts, {e: o for e, o in edges.items() if o}, faces
+                off = ((pb[m] - aim_i) ** 2).sum() + ((pb[n] - aim_j) ** 2).sum()
+                pairs.append((round(float(off), 6), int(m), int(n)))
+    good = []
+    for _, m, n in sorted(pairs)[:80]:
+        turns = [frame(pa[i], pa[j], 1).T @ frame(pb[m], pb[n], hand) for hand in (1, -1)]
+        for turn in sorted(turns, key=lambda t: round(float(((t - side) ** 2).sum()), 6)):
+            error = gap(pa @ turn, b.surface, limit)
+            if error <= limit:
+                error = max(error, gap(pb @ turn.T, a.surface, limit))
+            if error <= limit:
+                good.append((error, turn))
+                if error < 2e-3:
+                    return first_good(good)
+    return first_good(good) if good else (math.inf, None)
 
 
-def match_parts(a, b):
-    """Önce yapıya bak. Tam oturmuyorsa konuma göre de dene, daha iyi oturanı al."""
-    def error(maps):
-        return fit_error(a.points, b.points[[b.row[maps[0][v]] for v in a.verts]]) if maps else math.inf
+def faces_at(part, point, area, inside):
+    """Bu noktadaki yüz. Üst üste binen yüzlerde alana bakılır.
 
-    first = match_by_structure(a, b)
-    if error(first) < 0.02:
-        return first
-    second = match_by_position(a, b)
-    return second if error(second) < error(first) else first
+    inside: aranan yüz bunun bir parçası olabilir, o yüzden onu içine alabilen en küçük yüz seçilir.
+    """
+    distance = part.surface.find_nearest(point)[3]
+    if distance is None:
+        return set()
+    near = {hit[2] for hit in part.surface.find_nearest_range(point, distance + 0.003)}
+    def score(n):
+        ratio = part.areas[n] / max(area, 1e-20)
+        off = float(np.linalg.norm(part.middles[n] - point))
+        if inside:
+            return (ratio < 0.9, round(ratio if ratio >= 0.9 else -ratio, 2), off, n)
+        return (round(abs(math.log(max(ratio, 1e-9))), 1), off, n)
+    return {min(near, key=score)} if near else set()
+
+
+def carry_by_surface(a, b, turn, groups):
+    """Seçili vertex, kenar ve yüzlerin b'de aynı yere denk gelenleri."""
+    verts, edges, faces = groups
+    def nearest(vert):
+        _, n, distance = b.cloud.find(a.points[a.row[vert]] @ turn)
+        return b.verts[n] if distance < 0.05 else None
+
+    chosen = [v for v in map(nearest, verts) if v]
+    if edges:
+        between = {frozenset(e.verts): e for e in b.edges}
+        chosen += [e for e in (between.get(frozenset(map(nearest, e.verts))) for e in edges) if e]
+    if faces:
+        number = {f: n for n, f in enumerate(a.face_list)}
+        wanted = {number[f] for f in faces}
+        hits = set()
+        for n in wanted:
+            hits |= faces_at(b, a.middles[n] @ turn, a.areas[n], False)
+        # Kaynaktaki tek yüz burada birkaç yüze bölünmüş olabilir
+        back = b.points @ turn.T
+        for n, middle in enumerate(b.middles @ turn.T):
+            if n in hits or not faces_at(a, middle, b.areas[n], True) & wanted:
+                continue
+            # Kenarından azıcık değen yüz sayılmasın: köşelerine doğru da bak
+            probes = [middle + (back[v] - middle) * 0.7 for v in b.polygons[n]]
+            inside = sum(bool(faces_at(a, probe, b.areas[n], True) & wanted) for probe in probes)
+            if inside >= 0.75 * len(probes):
+                hits.add(n)
+        chosen += [b.face_list[n] for n in sorted(hits)]
+    return chosen
+
+
+def carry_selection(a, b, axes, groups, turn=None):
+    """a'da seçili olanların b'deki karşılıkları. Eşleştirilemezse None."""
+    if turn is None:
+        side = natural_side(a, b, axes)
+        error, maps = match_by_structure(a, b, side)
+        if error >= 0.02:
+            surface_error, turn = match_by_surface(a, b, side, 0.05)
+            if surface_error >= error:
+                turn = None
+        if turn is None:
+            if maps is None:
+                return None
+            return [table[i] for table, items in zip(maps, groups) for i in items]
+    return carry_by_surface(a, b, turn, groups)
+
+
+def shape_of(part, shapes):
+    if id(part) not in shapes:
+        shapes[id(part)] = PartShape(part[0], part[2])
+    return shapes[id(part)]
 
 
 class MESH_OT_blendtoys_similar(bpy.types.Operator):
@@ -620,6 +733,8 @@ class MESH_OT_blendtoys_similar(bpy.types.Operator):
                 continue
             seen.add(obj.data)
             bm = bmesh.from_edit_mesh(obj.data)
+            for group in (bm.verts, bm.edges, bm.faces):
+                group.index_update()
             meshes.append((obj.data, bm))
             uv_layer = bm.loops.layers.uv.active if self.uv_islands else None
             matrix = np.array(obj.matrix_world.to_3x3())
@@ -638,25 +753,27 @@ class MESH_OT_blendtoys_similar(bpy.types.Operator):
 
         spreads = {shape: np.array([part_spread(f, m) for f, _, m in group])
                    for shape, group in sources.items()} if self.area else {}
-        found = []  # (kaynak, benzer parça)
+        shapes = {}  # hesaplanan parçalar bir daha hesaplanmasın
+        found = []  # (kaynak, benzer parça, dönüş)
         for part in parts:
             group = sources.get(part[1])
-            if not group:
-                continue
-            nearest = 0
-            if self.area:
-                nearest = self.nearest_size(part_spread(part[0], part[2]), spreads[part[1]])
-                if nearest is None:
+            if group:
+                nearest = self.nearest_size(part_spread(part[0], part[2]), spreads[part[1]]) if self.area else 0
+                if nearest is not None:
+                    found.append((group[nearest], part, None))
                     continue
-            found.append((group[nearest], part))
+            else:
+                match = self.same_surface(part, sources, shapes)
+                if match:
+                    found.append(match)
         count = len(found) + sum(map(len, sources.values()))
 
         if all(kinds):
             chosen = [f for group in sources.values() for faces, _, _ in group for f in faces]
-            chosen += [f for _, part in found for f in part[0]]
+            chosen += [f for _, part, _ in found for f in part[0]]
             failed = 0
         else:
-            chosen, failed = self.matching_items(sources, found, kinds)
+            chosen, failed = self.matching_items(sources, found, kinds, shapes)
             if not chosen:
                 self.report({"WARNING"}, "Nothing of the chosen type is selected")
                 return {"FINISHED"}
@@ -682,8 +799,27 @@ class MESH_OT_blendtoys_similar(bpy.types.Operator):
             self.report({"INFO"}, f"{count} parts selected")
         return {"FINISHED"}
 
+    def same_surface(self, part, sources, shapes):
+        """Yüz sayısı farklı ama aynı parça mı? Aynı modelin yüzleri farklı bölünmüş kopyalarını bulur."""
+        limit = self.tolerance / 100
+        for shape, group in sources.items():
+            if not shape[2] / 2 <= part[1][2] <= shape[2] * 2:
+                continue
+            for source in group:
+                a, b = shape_of(source, shapes), shape_of(part, shapes)
+                size = max(a.spread.max(), b.spread.max())
+                if np.abs(a.spread - b.spread).max() > limit * size + 1e-6:
+                    continue
+                if abs(a.area - b.area) > max(2 * limit, 0.01) * max(a.area, b.area):
+                    continue
+                side = natural_side(a, b, source[2])
+                _, turn = match_by_surface(a, b, side, min(0.01 + limit, 0.1))
+                if turn is not None:
+                    return source, part, turn
+        return None
+
     @staticmethod
-    def matching_items(sources, found, kinds):
+    def matching_items(sources, found, kinds, shapes):
         """Kaynakta seçili olanlar ve benzer parçalardaki karşılıkları."""
         def selected(faces):
             groups = ({v for f in faces for v in f.verts}, {e for f in faces for e in f.edges}, faces)
@@ -691,20 +827,16 @@ class MESH_OT_blendtoys_similar(bpy.types.Operator):
 
         picked = {id(source): selected(source[0]) for group in sources.values() for source in group}
         chosen = [item for groups in picked.values() for items in groups for item in items]
-        shapes, failed = {}, 0
-        for source, part in found:
+        failed = 0
+        for source, part, turn in found:
             groups = picked[id(source)]
             if not any(groups):
                 continue
-            if id(source) not in shapes:
-                shapes[id(source)] = PartShape(source[0], source[2])
-            a, b = shapes[id(source)], PartShape(part[0], part[2])
-            maps = match_parts(a, b)
-            if maps is None:
+            items = carry_selection(shape_of(source, shapes), shape_of(part, shapes), source[2], groups, turn)
+            if items is None:
                 failed += 1
                 continue
-            for table, items in zip(maps, groups):
-                chosen += [table[i] for i in items if i in table]
+            chosen += items
         return chosen, failed
 
     def nearest_size(self, spread, wanted):
