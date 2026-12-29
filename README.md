@@ -11,7 +11,7 @@ Blender'da **Merge by Distance** sonrası bozulan gölgelendirmeyi tek tuşla d�
 - Üst üste duran vertexleri birleştirir, detaylar çökmesin diye mesafeyi gerekirse kendisi düşürür
 - Normalleri düzeltir, içe aktarılan modellerden kalan eski normal verisini temizler
 - Üst üste binmiş çift yüzleri siler
-- Hangi kenarın keskin olduğunu modelin orijinal gölgelendirmesinden okur, pahları ve boruları bozmaz
+- Hangi kenarın keskin olduğunu modelin orijinal gölgelendirmesinden okur, bevel'leri ve boruları bozmaz
 
 ## Kurulum
 
