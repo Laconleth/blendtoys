@@ -11,7 +11,7 @@ Blender'da **Merge by Distance** sonrası bozulan gölgelendirmeyi tek tuşla d�
 - Üst üste duran vertexleri birleştirir, detaylar çökmesin diye mesafeyi gerekirse kendisi düşürür
 - Normalleri düzeltir, içe aktarılan modellerden kalan eski normal verisini temizler
 - Üst üste binmiş çift yüzleri siler
-- Dik kenarları keskin bırakır, kalanını yumuşatır
+- Hangi kenarın keskin olduğunu modelin orijinal gölgelendirmesinden okur, pahları ve boruları bozmaz
 
 ## Kurulum
 
@@ -35,7 +35,9 @@ Blender 4.1 ve üstü için yazıldı, 5.0'da test edildi.
 |---|---|
 | Mesafe | Bundan yakın vertexler birleşir |
 | Detayı koru | Mesafe modele göre fazlaysa düşürür |
-| Keskinlik açısı | Bundan dik kenarlar keskin kalır. Karakter gibi yuvarlak modellerde 60° ve üstünü dene |
+| Keskinliği orijinalden al | Keskin kenarları açıyla tahmin etmek yerine modelin orijinal gölgelendirmesinden okur |
+| Keskinlik açısı | Yalnızca orijinalden bilgi alınamayan yerde kullanılır: düz gölgeli ya da önceden merge atılıp bozulmuş modeller |
+| Eski normal verisini sil | Kapatırsan orijinal gölgelendirme birebir korunur ama modeli sonradan düzenlemek zorlaşır |
 | Çift yüzleri sil | Kumaş ve saç gibi bilerek çift yüzlü modellerde kapat |
 | İç duvarları da sil | Üst üste konmuş parçaların arasında kalan yüzü siler |
 

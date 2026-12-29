@@ -4,7 +4,7 @@
 bl_info = {
     "name": "Merge Düzeltici by @laconleth",
     "author": "@laconleth",
-    "version": (1, 1, 7),
+    "version": (1, 2, 0),
     "blender": (4, 1, 0),
     "location": "3D Viewport > N paneli > Düzeltici",
     "description": "Vertexleri güvenle birleştirir, bozulan gölgelendirmeyi düzeltir",
@@ -26,6 +26,11 @@ GITHUB_URL = "https://github.com/Laconleth"
 LINK_TEXT = "@laconleth"
 LINK_COLOR = (0.36, 0.64, 1.0)
 MODIFIER_NAME = "Düzeltici Weighted Normal"
+SOURCE_TOLERANCE = math.radians(3)
+STEEP = math.radians(70)
+SOURCE_NAME = "duzeltici_kaynak_normal"  # işlem sırasında kullanılan geçici veri
+GUESS_NAME = "duzeltici_karar"  # yüzün keskinliği neyle belirlendi, tekrar basınca aynı kalsın
+BY_ANGLE, BY_SOURCE = 1, 2
 MARK_NAME = "duzeltici_keskin"  # eklentinin kendi keskinleştirdiği kenarlar
 
 
@@ -126,9 +131,77 @@ def fix_normals(bm):
     bm.normal_update()
 
 
+def store_source_normals(mesh):
+    """Köşe normallerini, birleştirmeden sağ çıksınlar diye mesh verisine yaz."""
+    values = [0.0] * (len(mesh.loops) * 3)
+    mesh.corner_normals.foreach_get("vector", values)
+    old = mesh.attributes.get(SOURCE_NAME)
+    if old:
+        mesh.attributes.remove(old)
+    mesh.attributes.new(SOURCE_NAME, "FLOAT_VECTOR", "CORNER").data.foreach_set("vector", values)
+
+
+def restore_source_normals(mesh):
+    attribute = mesh.attributes[SOURCE_NAME]
+    values = [0.0] * (len(mesh.loops) * 3)
+    attribute.data.foreach_get("vector", values)
+    mesh.attributes.remove(attribute)
+    mesh.normals_split_custom_set(list(zip(values[::3], values[1::3], values[2::3])))
+
+
+def source_sharp_edges(bm, layer, guess, imported, untouched):
+    """Orijinal gölgelendirmede iki yanı farklı görünen kenarlar keskindir.
+
+    Üç durumda parça güvenilir bilgi taşımaz, yüzleri ikinci değerde döner ve açıya bakılır:
+    hiç yumuşak geçişi yoksa (düz gölgeli), dik köşeleri dahil her yeri yumuşaksa (önceden
+    birleştirilip bozulmuş) ya da önceki basışta zaten açıyla belirlenmişse.
+
+    imported: modelin kendi normalleri var. untouched: üst üste vertexleri de duruyor,
+    yani henüz birleştirilmemiş; böyle modelde yumuşak dik köşe bilerek yapılmıştır."""
+    normals = {}
+    for face in bm.faces:
+        flip = -1.0 if sum(l[layer].dot(face.normal) for l in face.loops) < 0 else 1.0
+        for loop in face.loops:
+            normals[loop] = loop[layer] = loop[layer] * flip
+
+    sharp, unknown = set(), set()
+    for island in islands(bm):
+        found, informed, steep = set(), False, False
+        for edge in {e for f in island for e in f.edges}:
+            if len(edge.link_faces) != 2:
+                continue
+            a, b = edge.link_loops
+            # Yönleri tutarlı komşu yüzlerde kenarın uçları ters sırada gelir
+            pairs = ((a, b.link_loop_next), (a.link_loop_next, b)) if a.vert != b.vert else (
+                (a, b), (a.link_loop_next, b.link_loop_next))
+            if any(normals[x].angle(normals[y], 0.0) > SOURCE_TOLERANCE for x, y in pairs):
+                found.add(edge)
+            elif edge.calc_face_angle(0.0) > SOURCE_TOLERANCE:
+                informed = True
+                steep = steep or edge.calc_face_angle(0.0) > STEEP
+        earlier = {f[guess] for f in island}
+        if BY_ANGLE in earlier:
+            trusted = False
+        elif BY_SOURCE in earlier or not steep:
+            trusted = informed
+        elif imported:
+            trusted = untouched or bool(found)
+        else:
+            trusted = any(not e.smooth for f in island for e in f.edges)
+        if trusted:
+            sharp |= found
+        else:
+            unknown.update(island)
+    return sharp, unknown
+
+
 def repair(obj, op):
     mesh = obj.data
-    if op.clear_normals and mesh.has_custom_normals:
+    imported = mesh.has_custom_normals
+    keep_normals = not op.clear_normals and imported
+    if op.from_source or keep_normals:
+        store_source_normals(mesh)
+    if mesh.has_custom_normals:
         with bpy.context.temp_override(object=obj, active_object=obj):
             bpy.ops.mesh.customdata_custom_splitnormals_clear()
 
@@ -137,7 +210,11 @@ def repair(obj, op):
         bm.from_mesh(mesh)
         # Önceki basışta bizim keskinleştirdiklerimizi geri al, yoksa açı değişse de kilitli kalırlar
         mark = bm.edges.layers.int.get(MARK_NAME) or bm.edges.layers.int.new(MARK_NAME)
+        guess = bm.faces.layers.int.get(GUESS_NAME) or bm.faces.layers.int.new(GUESS_NAME)
         for edge in bm.edges:
+            # Orijinalden alınmış olanlar kalır, açıyla bulunanlar yeniden hesaplanır
+            if op.from_source and edge.link_faces and all(f[guess] == BY_SOURCE for f in edge.link_faces):
+                continue
             if edge[mark]:
                 edge.smooth = True
                 edge[mark] = 0
@@ -153,21 +230,35 @@ def repair(obj, op):
             fix_normals(bm)
         bm.normal_update()
 
+        layer = bm.loops.layers.float_vector.get(SOURCE_NAME)
+        source_sharp, unknown = source_sharp_edges(
+            bm, layer, guess, imported, imported and merged > 0) if layer else (set(), set())
+        if not op.from_source:
+            unknown = set(bm.faces)
+
         for face in bm.faces:
             face.smooth = True
+            face[guess] = BY_ANGLE if face in unknown else BY_SOURCE
         for edge in bm.edges:
             count = len(edge.link_faces)
-            sharp = count > 2 or (count == 2 and edge.calc_face_angle(0.0) > op.angle)
+            if count == 2 and edge.link_faces[0] not in unknown:
+                sharp = edge in source_sharp
+            else:
+                sharp = count > 2 or (count == 2 and edge.calc_face_angle(0.0) > op.angle)
             if sharp:
                 if edge.smooth or not op.keep_sharp:
                     edge[mark] = 1
                 edge.smooth = False
             elif not op.keep_sharp:
                 edge.smooth = True
+        if layer and not keep_normals:
+            bm.loops.layers.float_vector.remove(layer)
         bm.to_mesh(mesh)
     finally:
         bm.free()
     mesh.update()
+    if keep_normals:
+        restore_source_normals(mesh)
 
     if op.weighted:
         mod = obj.modifiers.get(MODIFIER_NAME) or obj.modifiers.new(MODIFIER_NAME, "WEIGHTED_NORMAL")
@@ -187,16 +278,21 @@ class MESH_OT_merge_duzelt(bpy.types.Operator):
     safe: BoolProperty(
         name="Detayı koru", default=True,
         description="Mesafe modeldeki en kısa kenara göre fazlaysa otomatik düşürür")
+    from_source: BoolProperty(
+        name="Keskinliği orijinalden al", default=True,
+        description="Keskin kenarları açıyla tahmin etmez, modelin birleştirmeden önceki "
+                    "gölgelendirmesinden okur. Düz gölgeli parçalarda yine açı kullanılır")
     angle: FloatProperty(
         name="Keskinlik açısı", default=math.radians(30), min=0.0, max=math.pi, subtype="ANGLE",
-        description="Bundan dik kenarlar keskin kalır")
+        description="Bundan dik kenarlar keskin kalır. Yalnızca orijinalden bilgi alınamayan yerde kullanılır")
     keep_sharp: BoolProperty(
         name="Eski keskin kenarları koru", default=True,
         description="Önceden Mark Sharp yapılmış kenarlara dokunmaz")
     recalc_normals: BoolProperty(name="Normalleri düzelt", default=True)
     clear_normals: BoolProperty(
         name="Eski normal verisini sil", default=True,
-        description="İçe aktarılan modelden kalan custom split normal verisini temizler")
+        description="İçe aktarılan modelin özel normallerini siler. Kapatırsan orijinal gölgelendirme "
+                    "birebir korunur ama sonradan düzenlemesi zorlaşır")
     remove_duplicates: BoolProperty(
         name="Çift yüzleri sil", default=True,
         description="Aynı vertexleri kullanan üst üste yüzleri siler. Bilerek çift yüzlü modellerde kapat")
