@@ -4,10 +4,10 @@
 bl_info = {
     "name": "BlendToys by @laconleth",
     "author": "@laconleth",
-    "version": (2, 0, 0),
+    "version": (2, 1, 0),
     "blender": (4, 1, 0),
-    "location": "3D Viewport > N paneli > BlendToys",
-    "description": "Modelleme araçları: güvenli birleştirme ve benzer parça seçimi",
+    "location": "3D Viewport > Sidebar (N) > BlendToys",
+    "description": "Modelling tools: merge without breaking the shading, select similar parts",
     "doc_url": "https://github.com/Laconleth",
     "category": "Mesh",
 }
@@ -21,7 +21,7 @@ import bpy.utils.previews
 import gpu
 import numpy as np
 from bpy.props import BoolProperty, FloatProperty
-from mathutils import Matrix
+from mathutils import Matrix, kdtree
 
 GITHUB_URL = "https://github.com/Laconleth"
 LINK_TEXT = "@laconleth"
@@ -279,40 +279,40 @@ def repair(obj, op):
 
 class MESH_OT_blendtoys_merge(bpy.types.Operator):
     bl_idname = "mesh.blendtoys_merge"
-    bl_label = "Birleştir ve Düzelt"
-    bl_description = "Seçili mesh objelerinin tamamını birleştirir ve gölgelendirmesini düzeltir"
+    bl_label = "Merge & Fix"
+    bl_description = "Merges vertices on every selected mesh object and fixes the shading"
     bl_options = {"REGISTER", "UNDO"}
 
     distance: FloatProperty(
-        name="Mesafe", default=0.0001, min=0.0, soft_max=0.1, precision=5, unit="LENGTH",
-        description="Bundan yakın vertexler birleşir")
+        name="Distance", default=0.0001, min=0.0, soft_max=0.1, precision=5, unit="LENGTH",
+        description="Vertices closer than this are merged")
     safe: BoolProperty(
-        name="Detayı koru", default=True,
-        description="Mesafe modeldeki en kısa kenara göre fazlaysa otomatik düşürür")
+        name="Protect Details", default=True,
+        description="Lowers the distance automatically when it is too large for the shortest edges")
     from_source: BoolProperty(
-        name="Keskinliği orijinalden al", default=True,
-        description="Keskin kenarları açıyla tahmin etmez, modelin birleştirmeden önceki "
-                    "gölgelendirmesinden okur. Düz gölgeli parçalarda yine açı kullanılır")
+        name="Sharp Edges from Original", default=True,
+        description="Reads sharp edges from the shading the model had before merging instead of "
+                    "guessing them by angle. Flat shaded parts still use the angle")
     angle: FloatProperty(
-        name="Keskinlik açısı", default=math.radians(30), min=0.0, max=math.pi, subtype="ANGLE",
-        description="Bundan dik kenarlar keskin kalır. Yalnızca orijinalden bilgi alınamayan yerde kullanılır")
+        name="Sharp Angle", default=math.radians(30), min=0.0, max=math.pi, subtype="ANGLE",
+        description="Edges steeper than this stay sharp. Only used where the original shading gives no information")
     keep_sharp: BoolProperty(
-        name="Eski keskin kenarları koru", default=True,
-        description="Önceden Mark Sharp yapılmış kenarlara dokunmaz")
-    recalc_normals: BoolProperty(name="Normalleri düzelt", default=True)
+        name="Keep Existing Sharp Edges", default=True,
+        description="Leaves edges that were already marked sharp untouched")
+    recalc_normals: BoolProperty(name="Fix Normals", default=True)
     clear_normals: BoolProperty(
-        name="Eski normal verisini sil", default=True,
-        description="İçe aktarılan modelin özel normallerini siler. Kapatırsan orijinal gölgelendirme "
-                    "birebir korunur ama sonradan düzenlemesi zorlaşır")
+        name="Clear Custom Normals", default=True,
+        description="Removes the custom normals of imported models. Turn off to keep the original "
+                    "shading exactly, but the model gets harder to edit later")
     remove_duplicates: BoolProperty(
-        name="Çift yüzleri sil", default=True,
-        description="Aynı vertexleri kullanan üst üste yüzleri siler. Bilerek çift yüzlü modellerde kapat")
+        name="Remove Duplicate Faces", default=True,
+        description="Removes overlapping faces that share the same vertices. Turn off for models that are double sided on purpose")
     remove_walls: BoolProperty(
-        name="İç duvarları da sil", default=False,
-        description="Üst üste konmuş iki parçanın arasında kalan yüzü siler. Çift yüzleri sil açıkken çalışır")
+        name="Remove Inner Walls", default=False,
+        description="Removes the face left between two stacked parts. Needs Remove Duplicate Faces")
     weighted: BoolProperty(
-        name="Weighted Normal ekle", default=False,
-        description="Büyük düz yüzeyleri daha temiz gösteren modifier ekler")
+        name="Add Weighted Normal", default=False,
+        description="Adds a modifier that makes large flat surfaces look cleaner")
 
     @classmethod
     def poll(cls, context):
@@ -327,7 +327,7 @@ class MESH_OT_blendtoys_merge(bpy.types.Operator):
         elif context.mode == "OBJECT":
             objects = [o for o in context.selected_objects if o.type == "MESH"]
         else:
-            self.report({"WARNING"}, "Object Mode veya Edit Mode'a geç")
+            self.report({"WARNING"}, "Switch to Object Mode or Edit Mode")
             return {"CANCELLED"}
 
         done, skipped, merged, duplicates, limited = set(), 0, 0, 0, False
@@ -346,13 +346,13 @@ class MESH_OT_blendtoys_merge(bpy.types.Operator):
                 bpy.ops.object.mode_set(mode="EDIT")
 
         if not done:
-            self.report({"WARNING"}, "Düzenlenebilir mesh yok")
+            self.report({"WARNING"}, "No editable mesh")
             return {"CANCELLED"}
-        text = f"{merged} vertex birleşti, {duplicates} fazla yüz silindi"
+        text = f"{merged} vertices merged, {duplicates} extra faces removed"
         if limited:
-            text += ", detay bozulmasın diye mesafe düşürüldü"
+            text += ", distance lowered to protect details"
         if skipped:
-            text += f", {skipped} bağlı (linked) obje atlandı"
+            text += f", {skipped} linked objects skipped"
         self.report({"INFO"}, text)
         return {"FINISHED"}
 
@@ -393,22 +393,200 @@ def part_spread(faces, matrix):
     return np.sqrt(np.clip(values, 0, None))
 
 
+class PartShape:
+    """Parçaları eşlemek için gereken bilgiler: noktalar ortalanmış ve boyları eşitlenmiş."""
+
+    def __init__(self, faces, matrix):
+        self.faces = set(faces)
+        self.verts = list({v for f in faces for v in f.verts})
+        self.edges = {e for f in faces for e in f.edges}
+        self.row = {v: i for i, v in enumerate(self.verts)}
+        points = np.array([v.co[:] for v in self.verts]) @ matrix.T
+        points -= points.mean(axis=0)
+        self.points = points / (np.sqrt((points ** 2).sum(axis=1).mean()) or 1.0)
+
+    def loops(self):
+        return (l for f in self.faces for l in f.loops)
+
+    def ends(self, loop, flip=False):
+        a, b = loop.vert, loop.link_loop_next.vert
+        return (b, a) if flip else (a, b)
+
+    def kind(self, loop, flip=False):
+        a, b = self.ends(loop, flip)
+        return len(loop.face.verts), len(a.link_edges), len(b.link_edges)
+
+    def place(self, loop, flip=False):
+        """Kenarın iki ucu ve yüzün ortası. Yüz de lazım, yoksa kenarın öbür yanıyla karışır."""
+        a, b = self.ends(loop, flip)
+        middle = self.points[[self.row[v] for v in loop.face.verts]].mean(axis=0)
+        return np.concatenate((self.points[self.row[a]], self.points[self.row[b]], middle))
+
+    def across(self, loop):
+        """Kenarın öbür yanındaki tek yüz. Üç yüzün birleştiği kenarda belirsiz olduğu için yok."""
+        others = [l for l in loop.edge.link_loops if l != loop and l.face in self.faces]
+        return others[0] if len(others) == 1 else None
+
+
+def walk_parts(a, b, start_a, start_b, flip):
+    """İki parçayı aynı anda yüz yüz gez. Yapı aynıysa vertex, kenar ve yüz karşılıklarını döndürür."""
+    verts, edges, faces = {}, {}, {start_a.face: start_b.face}
+    stack = [(start_a, start_b, flip)]
+    while stack:
+        la, lb, flip = stack.pop()
+        if len(la.face.verts) != len(lb.face.verts):
+            return None, len(faces)
+        for _ in la.face.verts:
+            for va, vb in zip(a.ends(la), b.ends(lb, flip)):
+                if verts.setdefault(va, vb) != vb:
+                    return None, len(faces)
+            if edges.setdefault(la.edge, lb.edge) != lb.edge:
+                return None, len(faces)
+            oa, ob = a.across(la), b.across(lb)
+            if (oa is None) != (ob is None):
+                return None, len(faces)
+            if oa is not None:
+                if oa.face not in faces:
+                    faces[oa.face] = ob.face
+                    stack.append((oa, ob, verts[oa.vert] != ob.vert))
+                elif faces[oa.face] != ob.face:
+                    return None, len(faces)
+            la, lb = la.link_loop_next, lb.link_loop_prev if flip else lb.link_loop_next
+    whole = (len(verts) == len(a.verts) == len(set(verts.values()))
+             and len(faces) == len(a.faces) == len(set(faces.values())))
+    return ((verts, edges, faces) if whole else None), len(faces)
+
+
+def fit_error(a, b):
+    """b noktaları a'nın üstüne döndürülünce (gerekirse aynalanınca) kalan en büyük fark."""
+    u, _, v = np.linalg.svd(b.T @ a)
+    return float(np.sqrt((((b @ (u @ v)) - a) ** 2).sum(axis=1).max()))
+
+
+def match_by_structure(a, b):
+    kinds = {}
+    for loop in a.loops():
+        kinds.setdefault(a.kind(loop), []).append(loop)
+    start = min(kinds.values(), key=len)[0]
+    kind, place = a.kind(start), a.place(start)
+    # En az dönen karşılık önce denensin ki simetrik parçada seçim aynı tarafta kalsın
+    options = sorted(
+        ((float(((b.place(l, flip) - place) ** 2).sum()), i, l, flip)
+         for i, l in enumerate(b.loops()) for flip in (False, True) if b.kind(l, flip) == kind),
+        key=lambda o: (round(o[0], 6), o[1], o[3]))
+    best, best_error, budget = None, math.inf, max(20 * len(a.faces), 20000)
+    for _, _, loop, flip in options:
+        found, visited = walk_parts(a, b, start, loop, flip)
+        budget -= visited
+        if found:
+            verts = found[0]
+            error = fit_error(a.points, b.points[[b.row[verts[v]] for v in a.verts]])
+            if error < best_error - 1e-4:
+                best, best_error = found, error
+            if error < 2e-3:
+                break
+        if budget < 0:
+            break
+    return best
+
+
+def match_by_position(a, b):
+    """Yüzleri farklı bölünmüş ama noktaları aynı yerde olan parçalar için."""
+    def frame(x, y, side):
+        x = x / np.linalg.norm(x)
+        z = np.cross(x, y)
+        z /= np.linalg.norm(z)
+        return np.array((x, np.cross(z, x), z * side))
+
+    pa, pb = a.points, b.points
+    ra, rb = np.linalg.norm(pa, axis=1), np.linalg.norm(pb, axis=1)
+    i = int(ra.argmax())
+    j = int(np.linalg.norm(np.cross(pa, pa[i]), axis=1).argmax())
+    if np.linalg.norm(np.cross(pa[i], pa[j])) < 1e-6:
+        return None
+    near = 0.02
+    pairs = []
+    for m in np.flatnonzero(np.abs(rb - ra[i]) < near):
+        gap = np.linalg.norm(pb - pb[m], axis=1) - np.linalg.norm(pa[j] - pa[i])
+        for n in np.flatnonzero((np.abs(rb - ra[j]) < near) & (np.abs(gap) < near)):
+            if np.linalg.norm(np.cross(pb[m], pb[n])) > 1e-6:
+                pairs.append((((pb[m] - pa[i]) ** 2).sum() + ((pb[n] - pa[j]) ** 2).sum(), m, n))
+    tree = kdtree.KDTree(len(pb))
+    for n, point in enumerate(pb):
+        tree.insert(point, n)
+    tree.balance()
+    best, best_error = None, 0.05
+    for _, m, n in sorted(pairs)[:60]:
+        for side in (1, -1):
+            turn = frame(pa[i], pa[j], 1).T @ frame(pb[m], pb[n], side)
+            hits, error = [], 0.0
+            for point in pa @ turn:
+                _, hit, distance = tree.find(point)
+                hits.append(hit)
+                error = max(error, distance)
+                if error >= best_error - 1e-4:
+                    break
+            else:
+                if len(set(hits)) == len(hits):
+                    best, best_error = hits, error
+        if best_error < 2e-3:
+            break
+    if best is None:
+        return None
+    verts = {v: b.verts[n] for v, n in zip(a.verts, best)}
+    by_ends = {frozenset(e.verts): e for e in b.edges}
+    by_corners = {frozenset(f.verts): f for f in b.faces}
+    pick = lambda table, item: table.get(frozenset(verts[v] for v in item.verts))
+    edges = {e: pick(by_ends, e) for e in a.edges}
+    faces = {f: pick(by_corners, f) for f in a.faces}
+    missing = [f for f, other in faces.items() if other is None]
+    if missing:  # bölünme farklı: ortasına en yakın yüzü al
+        middle = lambda part, f: part.points[[part.row[v] for v in f.verts]].mean(axis=0)
+        others = list(b.faces)
+        middles = np.array([middle(b, f) for f in others])
+        for f in missing:
+            aim = b.points[[b.row[verts[v]] for v in f.verts]].mean(axis=0)
+            faces[f] = others[int(((middles - aim) ** 2).sum(axis=1).argmin())]
+    return verts, {e: o for e, o in edges.items() if o}, faces
+
+
+def match_parts(a, b):
+    """Önce yapıya bak. Tam oturmuyorsa konuma göre de dene, daha iyi oturanı al."""
+    def error(maps):
+        return fit_error(a.points, b.points[[b.row[maps[0][v]] for v in a.verts]]) if maps else math.inf
+
+    first = match_by_structure(a, b)
+    if error(first) < 0.02:
+        return first
+    second = match_by_position(a, b)
+    return second if error(second) < error(first) else first
+
+
 class MESH_OT_blendtoys_similar(bpy.types.Operator):
     bl_idname = "mesh.blendtoys_similar"
     bl_label = "Similar Selection"
-    bl_description = "Seçili parçanın benzerlerini bulup seçer. Parçanın tek bir yüzü seçili olsa yeter"
+    bl_description = "Finds and selects parts similar to the selected one. Selecting a single face of the part is enough"
     bl_options = {"REGISTER", "UNDO"}
 
     area: BoolProperty(
         name="Area", default=True,
-        description="Açık: yalnızca aynı şekil ve boydaki parçalar. "
-                    "Kapalı: yapısı aynı olan her parça, büyüklüğü farklı olsa da")
+        description="On: only parts with the same shape and size. "
+                    "Off: every part with the same structure, even if the size differs")
     tolerance: FloatProperty(
-        name="Tolerans", default=2.0, min=0.01, soft_max=20.0, max=100.0, precision=2, subtype="PERCENTAGE",
-        description="Parçaların ölçüsü en fazla bu kadar farklı olabilir. Düşürürsen kalınlığı az farklı olanları da ayırır")
+        name="Tolerance", default=2.0, min=0.01, soft_max=20.0, max=100.0, precision=2, subtype="PERCENTAGE",
+        description="How much the size of the parts may differ. Lower it to tell apart parts of slightly different thickness")
     uv_islands: BoolProperty(
-        name="UV adasına göre", default=False,
-        description="Bağlı parçalar yerine UV adalarını karşılaştırır")
+        name="By UV Island", default=False,
+        description="Compares UV islands instead of connected parts")
+    use_vert: BoolProperty(
+        name="Vertex", default=True,
+        description="Select the matching vertices on every similar part. With all three on, whole parts are selected")
+    use_edge: BoolProperty(
+        name="Edge", default=True,
+        description="Select the matching edges on every similar part. With all three on, whole parts are selected")
+    use_face: BoolProperty(
+        name="Face", default=True,
+        description="Select the matching faces on every similar part. With all three on, whole parts are selected")
 
     @classmethod
     def poll(cls, context):
@@ -423,9 +601,19 @@ class MESH_OT_blendtoys_similar(bpy.types.Operator):
         row.enabled = self.area
         row.prop(self, "tolerance")
         layout.prop(self, "uv_islands")
+        col = layout.column(heading="Select")
+        col.prop(self, "use_vert")
+        col.prop(self, "use_edge")
+        col.prop(self, "use_face")
 
     def execute(self, context):
-        meshes, parts, sources = [], [], []
+        kinds = (self.use_vert, self.use_edge, self.use_face)
+        if not any(kinds):
+            self.report({"WARNING"}, "Turn on Vertex, Edge or Face")
+            return {"FINISHED"}
+
+        settings = context.tool_settings
+        meshes, parts, sources = [], [], {}
         seen = set()
         for obj in context.objects_in_mode_unique_data:
             if obj.type != "MESH" or obj.data in seen:
@@ -438,42 +626,92 @@ class MESH_OT_blendtoys_similar(bpy.types.Operator):
             for faces in find_parts(bm, uv_layer):
                 shape = (len(faces), len({e for f in faces for e in f.edges}),
                          len({v for f in faces for v in f.verts}))
-                parts.append((faces, shape, matrix))
-                if self.is_source(faces, context.tool_settings.mesh_select_mode):
-                    sources.append((faces, shape, matrix))
+                part = (faces, shape, matrix)
+                if self.is_source(faces, settings.mesh_select_mode):
+                    sources.setdefault(shape, []).append(part)
+                else:
+                    parts.append(part)
 
         if not sources:
-            self.report({"WARNING"}, "Önce bir parça ya da parçanın bir yüzünü seç")
+            self.report({"WARNING"}, "Select a part or one of its faces first")
             return {"CANCELLED"}
 
-        wanted = {}
-        for faces, shape, matrix in sources:
-            spreads = wanted.setdefault(shape, {})
+        spreads = {shape: np.array([part_spread(f, m) for f, _, m in group])
+                   for shape, group in sources.items()} if self.area else {}
+        found = []  # (kaynak, benzer parça)
+        for part in parts:
+            group = sources.get(part[1])
+            if not group:
+                continue
+            nearest = 0
             if self.area:
-                spread = part_spread(faces, matrix)
-                spreads[tuple(spread.round(6))] = spread
-        wanted = {shape: np.array(list(s.values())) for shape, s in wanted.items()}
-        found = [faces for faces, shape, matrix in parts
-                 if shape in wanted and (not self.area or self.same_size(
-                     part_spread(faces, matrix), wanted[shape]))]
+                nearest = self.nearest_size(part_spread(part[0], part[2]), spreads[part[1]])
+                if nearest is None:
+                    continue
+            found.append((group[nearest], part))
+        count = len(found) + sum(map(len, sources.values()))
+
+        if all(kinds):
+            chosen = [f for group in sources.values() for faces, _, _ in group for f in faces]
+            chosen += [f for _, part in found for f in part[0]]
+            failed = 0
+        else:
+            chosen, failed = self.matching_items(sources, found, kinds)
+            if not chosen:
+                self.report({"WARNING"}, "Nothing of the chosen type is selected")
+                return {"FINISHED"}
+            settings.mesh_select_mode = kinds
+
         for mesh, bm in meshes:
             for group in (bm.faces, bm.edges, bm.verts):
                 for item in group:
                     item.select = False
             bm.select_history.clear()
-        for faces in found:
-            for face in faces:
-                face.select_set(True)
+        for item in chosen:
+            item.select_set(True)
         for mesh, bm in meshes:
+            if not all(kinds):
+                bm.select_mode = {name for name, on in zip(("VERT", "EDGE", "FACE"), kinds) if on}
+                bm.select_flush_mode()
             if hasattr(bm, "uv_select_sync_valid"):
                 bm.uv_select_sync_valid = False  # UV penceresi yeni seçimi mesh'ten alsın
             bmesh.update_edit_mesh(mesh, loop_triangles=False, destructive=False)
-        self.report({"INFO"}, f"{len(found)} parça seçildi")
+        if failed:
+            self.report({"WARNING"}, f"{count - failed} parts selected, {failed} skipped: could not match their layout")
+        else:
+            self.report({"INFO"}, f"{count} parts selected")
         return {"FINISHED"}
 
-    def same_size(self, spread, wanted):
+    @staticmethod
+    def matching_items(sources, found, kinds):
+        """Kaynakta seçili olanlar ve benzer parçalardaki karşılıkları."""
+        def selected(faces):
+            groups = ({v for f in faces for v in f.verts}, {e for f in faces for e in f.edges}, faces)
+            return [[i for i in group if i.select] if on else [] for on, group in zip(kinds, groups)]
+
+        picked = {id(source): selected(source[0]) for group in sources.values() for source in group}
+        chosen = [item for groups in picked.values() for items in groups for item in items]
+        shapes, failed = {}, 0
+        for source, part in found:
+            groups = picked[id(source)]
+            if not any(groups):
+                continue
+            if id(source) not in shapes:
+                shapes[id(source)] = PartShape(source[0], source[2])
+            a, b = shapes[id(source)], PartShape(part[0], part[2])
+            maps = match_parts(a, b)
+            if maps is None:
+                failed += 1
+                continue
+            for table, items in zip(maps, groups):
+                chosen += [table[i] for i in items if i in table]
+        return chosen, failed
+
+    def nearest_size(self, spread, wanted):
         gap = np.abs(wanted - spread).max(axis=1)
-        return bool((gap <= self.tolerance / 100 * np.maximum(wanted.max(axis=1), spread.max()) + 1e-6).any())
+        limit = self.tolerance / 100 * np.maximum(wanted.max(axis=1), spread.max()) + 1e-6
+        fits = np.flatnonzero(gap <= limit)
+        return int(fits[gap[fits].argmin()]) if len(fits) else None
 
     @staticmethod
     def is_source(faces, mode):
@@ -486,8 +724,8 @@ class MESH_OT_blendtoys_similar(bpy.types.Operator):
 
 class WM_OT_blendtoys_github(bpy.types.Operator):
     bl_idname = "wm.blendtoys_github"
-    bl_label = "GitHub profilini aç"
-    bl_description = "Tıklayınca tarayıcıda açılır: " + GITHUB_URL
+    bl_label = "Open GitHub Profile"
+    bl_description = "Opens in your browser: " + GITHUB_URL
     bl_options = {"INTERNAL"}
 
     def execute(self, context):
@@ -530,7 +768,7 @@ class VIEW3D_PT_blendtoys_merge(bpy.types.Panel):
         col = self.layout.column()
         col.scale_y = 1.5
         col.operator("mesh.blendtoys_merge", icon="AUTOMERGE_ON")
-        self.layout.label(text="Ayarlar: tıkladıktan sonra sol altta")
+        self.layout.label(text="Settings: bottom left after clicking")
 
 
 class VIEW3D_PT_blendtoys_selection(bpy.types.Panel):
@@ -545,7 +783,7 @@ class VIEW3D_PT_blendtoys_selection(bpy.types.Panel):
         col.scale_y = 1.5
         col.operator("mesh.blendtoys_similar", icon="SELECT_SUBTRACT")
         if context.mode != "EDIT_MESH":
-            self.layout.label(text="Edit Mode'da bir parça seç")
+            self.layout.label(text="Select a part in Edit Mode")
 
 
 def clear_similar_menu():

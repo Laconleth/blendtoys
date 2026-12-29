@@ -1,73 +1,79 @@
 # BlendToys
 
-Blender için modelleme araçları. Şu an iki araç var:
+Modelling tools for Blender. Two tools so far:
 
-- **Merge Tool:** Merge by Distance sonrası bozulan gölgelendirmeyi tek tuşla düzeltir
-- **Selection Tool:** Seçtiğin parçanın benzerlerini bulup seçer
+- **Merge Tool:** merges vertices in one click without breaking the shading
+- **Selection Tool:** finds and selects parts similar to the one you picked
 
-*Modelling tools for Blender: merge vertices without breaking the shading, and select similar parts in one click. The interface is mostly in Turkish.*
+![Panel](images/panel.png)
 
-![Panel](gorseller/panel.png)
+## Installation
 
-## Kurulum
+1. Download `blendtoys.zip` from [the latest release](https://github.com/Laconleth/blendtoys/releases/latest), do not unzip it
+2. In Blender, open **Edit > Preferences > Add-ons**
+3. Click the arrow in the top right, choose **Install from Disk** and pick the zip
+4. Tick **BlendToys by @laconleth** if it is not ticked already
 
-1. Sağ üstteki **Releases** bölümünden zip'i indir, açma
-2. Blender'da **Edit > Preferences > Add-ons** bölümüne gir
-3. Sağ üstteki oktan **Install from Disk** de ve zip'i seç
-4. **BlendToys by @laconleth** tikli değilse tikle
+If you have a 1.x version installed, remove it from the same place first.
 
-1.x sürümü kuruluysa önce onu aynı yerden kaldır.
-
-Blender 4.1 ve üstü için yazıldı, 5.0'da denendi.
+Made for Blender 4.1 and newer, tested on 5.0 and 5.3.1.
 
 ## Merge Tool
 
-![Orijinal, normal merge ve eklentiyle](gorseller/once-sonra.png)
+![Original, regular merge and BlendToys](images/before-after.png)
 
-- Üst üste duran vertexleri birleştirir, detaylar çökmesin diye mesafeyi gerekirse kendisi düşürür
-- Normalleri düzeltir, içe aktarılan modellerden kalan eski normal verisini temizler
-- Üst üste binmiş çift yüzleri siler
-- Hangi kenarın keskin olduğunu modelin orijinal gölgelendirmesinden okur, bevel'leri ve boruları bozmaz
+- Merges overlapping vertices and lowers the distance by itself when details would collapse
+- Fixes normals and clears old normal data left over from imported models
+- Removes duplicate faces
+- Reads sharp edges from the original shading, so bevels and pipes stay clean
 
-1. Objeyi seç. Önceden merge yapma, onu eklenti yapıyor
-2. `N` tuşuna bas, **BlendToys** sekmesini aç
-3. **Birleştir ve Düzelt**'e tıkla
-4. Gerekirse sol altta açılan kutudan ayarları değiştir
+**How to use**
 
-| Ayar | Ne işe yarar? |
+1. Select the object. Do not merge it beforehand, the add-on does that
+2. Press `N` and open the **BlendToys** tab
+3. Click **Merge & Fix**
+4. Adjust the settings in the box at the bottom left if needed
+
+| Setting | What it does |
 |---|---|
-| Mesafe | Bundan yakın vertexler birleşir |
-| Detayı koru | Mesafe modele göre fazlaysa düşürür |
-| Keskinliği orijinalden al | Keskin kenarları açıyla tahmin etmek yerine modelin orijinal gölgelendirmesinden okur |
-| Keskinlik açısı | Yalnızca orijinalden bilgi alınamayan yerde kullanılır: düz gölgeli ya da önceden merge atılıp bozulmuş modeller |
-| Eski normal verisini sil | Kapatırsan orijinal gölgelendirme birebir korunur ama modeli sonradan düzenlemek zorlaşır |
-| Çift yüzleri sil | Kumaş ve saç gibi bilerek çift yüzlü modellerde kapat |
-| İç duvarları da sil | Üst üste konmuş parçaların arasında kalan yüzü siler |
+| Distance | Vertices closer than this are merged |
+| Protect Details | Lowers the distance when it is too large for the model |
+| Sharp Edges from Original | Reads sharp edges from the original shading instead of guessing them by angle |
+| Sharp Angle | Only used where the original gives no information: flat shaded models, or models already broken by an earlier merge |
+| Keep Existing Sharp Edges | Leaves edges that were already marked sharp untouched |
+| Fix Normals | Makes the faces point the right way |
+| Clear Custom Normals | Turn off to keep the original shading exactly, but the model gets harder to edit later |
+| Remove Duplicate Faces | Turn off for models that are double sided on purpose, such as cloth and hair |
+| Remove Inner Walls | Removes the face left between two stacked parts |
+| Add Weighted Normal | Adds a modifier that makes large flat surfaces look cleaner |
 
 ## Selection Tool
 
-![Similar Selection](gorseller/selection.png)
+![Similar Selection](images/selection.png)
 
-1. Edit Mode'da parçanın tek bir yüzünü seç
-2. Panelden **Similar Selection**'a bas ya da **Shift + G** menüsünün en altından seç
-3. Gerekirse sol altta açılan kutudan ayarları değiştir
+1. In Edit Mode, select a face of the part, or the exact faces, edges or vertices you want
+2. Click **Similar Selection** in the panel, or at the bottom of the **Shift + G** menu
+3. Adjust the settings in the box at the bottom left if needed
 
-| Ayar | Ne işe yarar? |
+| Setting | What it does |
 |---|---|
-| Area | Açıkken yalnızca aynı şekil ve boydaki parçaları, kapalıyken boyu farklı olsa da aynı yapıdaki her parçayı seçer |
-| Tolerans | Parçaların ölçüsü en fazla bu kadar farklı olabilir. Düşürürsen kalınlığı az farklı olanları da ayırır |
-| UV adasına göre | Bağlı parçalar yerine UV adalarını karşılaştırır |
+| Area | On: only parts with the same shape and size. Off: every part with the same structure, even if the size differs |
+| Tolerance | How much the size may differ. Lower it to tell apart parts of slightly different thickness |
+| By UV Island | Compares UV islands instead of connected parts |
+| Vertex, Edge, Face | All three on: selects whole parts. Otherwise: selects only what you had selected, on every similar part |
 
-## Bilinen sınırlar
+## Known limits
 
 **Merge Tool**
-- Edit Mode'da bile objenin tamamına uygulanır
-- İç içe geçen parçaları tek gövde yapmaz, onun için Boolean kullan
-- Önceki bir merge'de çökmüş detayı geri getiremez
+- Works on the whole object, even in Edit Mode
+- Does not join intersecting parts into one body, use Boolean for that
+- Cannot bring back details that collapsed in an earlier merge
 
 **Selection Tool**
-- Merge atılmamış modelde bir parça kopuk yüzlerden oluşabilir ve eksik seçilir, önce Merge Tool'u kullan
+- On an unmerged model a part can be made of loose faces and get selected only partly, so use the Merge Tool first
+- With only Vertex or Edge on, Blender also fills faces whose corners or edges are all selected
+- Parts with a different face layout may be skipped or matched slightly off. The number of skipped parts is shown at the bottom
 
-## Lisans
+## License
 
 [GPL-3.0-or-later](LICENSE) © 2026 [Laconleth](https://github.com/Laconleth)
