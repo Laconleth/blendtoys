@@ -1,0 +1,368 @@
+# SPDX-FileCopyrightText: 2026 Laconleth (https://github.com/Laconleth)
+# SPDX-License-Identifier: GPL-3.0-or-later
+
+bl_info = {
+    "name": "Merge Düzeltici by @laconleth",
+    "author": "@laconleth",
+    "version": (1, 1, 7),
+    "blender": (4, 1, 0),
+    "location": "3D Viewport > N paneli > Düzeltici",
+    "description": "Vertexleri güvenle birleştirir, bozulan gölgelendirmeyi düzeltir",
+    "doc_url": "https://github.com/Laconleth",
+    "category": "Mesh",
+}
+
+import math
+
+import blf
+import bmesh
+import bpy
+import bpy.utils.previews
+import gpu
+from bpy.props import BoolProperty, FloatProperty
+from mathutils import Matrix
+
+GITHUB_URL = "https://github.com/Laconleth"
+LINK_TEXT = "@laconleth"
+LINK_COLOR = (0.36, 0.64, 1.0)
+MODIFIER_NAME = "Düzeltici Weighted Normal"
+MARK_NAME = "duzeltici_keskin"  # eklentinin kendi keskinleştirdiği kenarlar
+
+
+def safe_distance(bm, wanted):
+    """Mesafeyi en kısa gerçek kenarın %40'ıyla sınırla ki detaylar çökmesin."""
+    if not bm.verts:
+        return wanted
+    size = max(
+        max(v.co[i] for v in bm.verts) - min(v.co[i] for v in bm.verts)
+        for i in range(3)
+    )
+    tiny = size * 1e-5  # bundan kısa kenar detay değil, artıktır
+    shortest = min((l for l in (e.calc_length() for e in bm.edges) if l > tiny), default=None)
+    return wanted if shortest is None else min(wanted, shortest * 0.4)
+
+
+def weld(bm, dist, remove_duplicates, remove_walls):
+    """Birleştir. remove_doubles üst üste binen yüzleri kendiliğinden sildiği için
+    korunacaklarsa önce ayrılıp kendi aralarında birleştirilirler."""
+    target = bmesh.ops.find_doubles(bm, verts=bm.verts[:], dist=dist)["targetmap"]
+    bm.normal_update()
+    first, extra, wall_keys = {}, [], set()
+    for face in bm.faces:
+        key = frozenset(target.get(v, v) for v in face.verts)
+        if len(key) < 3:
+            continue
+        if key in first:
+            extra.append(face)
+            if face.normal.dot(first[key].normal) < 0:
+                wall_keys.add(key)
+        else:
+            first[key] = face
+
+    if extra and not remove_duplicates:
+        geom = bmesh.ops.split(bm, geom=extra)["geom"]
+        apart = {g for g in geom if isinstance(g, bmesh.types.BMVert)}
+        main = [v for v in bm.verts if v not in apart]
+        bmesh.ops.remove_doubles(bm, verts=main, dist=dist)
+        bmesh.ops.remove_doubles(bm, verts=list(apart), dist=dist)
+        return 0, 0
+
+    # Zaten aynı vertexleri paylaşan çiftleri remove_doubles silmez
+    if extra:
+        bmesh.ops.delete(bm, geom=extra, context="FACES_ONLY")
+    walls = [first[k] for k in wall_keys]
+    bmesh.ops.remove_doubles(bm, verts=bm.verts[:], dist=dist)
+    return len(extra), delete_walls(bm, {f for f in walls if f.is_valid}) if remove_walls else 0
+
+
+def delete_walls(bm, faces):
+    """İki parçanın birleştiği yerde içeride kalan, çevresi tamamen kapalı yüzleri sil."""
+    doomed = []
+    while faces:
+        stack, group = [faces.pop()], []
+        while stack:
+            face = stack.pop()
+            group.append(face)
+            for edge in face.edges:
+                for other in edge.link_faces:
+                    if other in faces:
+                        faces.remove(other)
+                        stack.append(other)
+        members = set(group)
+        rim = [e for f in group for e in f.edges if sum(x in members for x in e.link_faces) == 1]
+        if rim and all(len(e.link_faces) > 2 for e in rim):
+            doomed += group
+    if doomed:
+        bmesh.ops.delete(bm, geom=doomed, context="FACES")
+    return len(doomed)
+
+
+def islands(bm):
+    todo = set(bm.faces)
+    while todo:
+        stack = [todo.pop()]
+        island = []
+        while stack:
+            face = stack.pop()
+            island.append(face)
+            for edge in face.edges:
+                for other in edge.link_faces:
+                    if other in todo:
+                        todo.remove(other)
+                        stack.append(other)
+        yield island
+
+
+def fix_normals(bm):
+    """Yönleri tutarlı yap. Açık parçalarda çoğunluğun eski yönünü koru."""
+    bm.normal_update()
+    old = {f: f.normal.copy() for f in bm.faces}
+    bmesh.ops.recalc_face_normals(bm, faces=bm.faces[:])
+    bm.normal_update()
+    for island in islands(bm):
+        if any(e.is_boundary for f in island for e in f.edges):
+            if sum(f.normal.dot(old[f]) * f.calc_area() for f in island) < 0:
+                bmesh.ops.reverse_faces(bm, faces=island)
+    bm.normal_update()
+
+
+def repair(obj, op):
+    mesh = obj.data
+    if op.clear_normals and mesh.has_custom_normals:
+        with bpy.context.temp_override(object=obj, active_object=obj):
+            bpy.ops.mesh.customdata_custom_splitnormals_clear()
+
+    bm = bmesh.new()
+    try:
+        bm.from_mesh(mesh)
+        # Önceki basışta bizim keskinleştirdiklerimizi geri al, yoksa açı değişse de kilitli kalırlar
+        mark = bm.edges.layers.int.get(MARK_NAME) or bm.edges.layers.int.new(MARK_NAME)
+        for edge in bm.edges:
+            if edge[mark]:
+                edge.smooth = True
+                edge[mark] = 0
+        before = len(bm.verts)
+        # Mesafe dünya biriminde girilir, objenin scale'ine göre çevir
+        scale = max(abs(s) for s in obj.matrix_world.to_scale()) or 1.0
+        wanted = op.distance / scale
+        dist = safe_distance(bm, wanted) if op.safe else wanted
+        duplicates, walls = weld(bm, dist, op.remove_duplicates, op.remove_walls)
+        merged = before - len(bm.verts)
+
+        if op.recalc_normals:
+            fix_normals(bm)
+        bm.normal_update()
+
+        for face in bm.faces:
+            face.smooth = True
+        for edge in bm.edges:
+            count = len(edge.link_faces)
+            sharp = count > 2 or (count == 2 and edge.calc_face_angle(0.0) > op.angle)
+            if sharp:
+                if edge.smooth or not op.keep_sharp:
+                    edge[mark] = 1
+                edge.smooth = False
+            elif not op.keep_sharp:
+                edge.smooth = True
+        bm.to_mesh(mesh)
+    finally:
+        bm.free()
+    mesh.update()
+
+    if op.weighted:
+        mod = obj.modifiers.get(MODIFIER_NAME) or obj.modifiers.new(MODIFIER_NAME, "WEIGHTED_NORMAL")
+        mod.keep_sharp = True
+    return merged, duplicates + walls, dist < wanted
+
+
+class MESH_OT_merge_duzelt(bpy.types.Operator):
+    bl_idname = "mesh.merge_duzelt"
+    bl_label = "Birleştir ve Düzelt"
+    bl_description = "Seçili mesh objelerinin tamamını birleştirir ve gölgelendirmesini düzeltir"
+    bl_options = {"REGISTER", "UNDO"}
+
+    distance: FloatProperty(
+        name="Mesafe", default=0.0001, min=0.0, soft_max=0.1, precision=5, unit="LENGTH",
+        description="Bundan yakın vertexler birleşir")
+    safe: BoolProperty(
+        name="Detayı koru", default=True,
+        description="Mesafe modeldeki en kısa kenara göre fazlaysa otomatik düşürür")
+    angle: FloatProperty(
+        name="Keskinlik açısı", default=math.radians(30), min=0.0, max=math.pi, subtype="ANGLE",
+        description="Bundan dik kenarlar keskin kalır")
+    keep_sharp: BoolProperty(
+        name="Eski keskin kenarları koru", default=True,
+        description="Önceden Mark Sharp yapılmış kenarlara dokunmaz")
+    recalc_normals: BoolProperty(name="Normalleri düzelt", default=True)
+    clear_normals: BoolProperty(
+        name="Eski normal verisini sil", default=True,
+        description="İçe aktarılan modelden kalan custom split normal verisini temizler")
+    remove_duplicates: BoolProperty(
+        name="Çift yüzleri sil", default=True,
+        description="Aynı vertexleri kullanan üst üste yüzleri siler. Bilerek çift yüzlü modellerde kapat")
+    remove_walls: BoolProperty(
+        name="İç duvarları da sil", default=False,
+        description="Üst üste konmuş iki parçanın arasında kalan yüzü siler. Çift yüzleri sil açıkken çalışır")
+    weighted: BoolProperty(
+        name="Weighted Normal ekle", default=False,
+        description="Büyük düz yüzeyleri daha temiz gösteren modifier ekler")
+
+    @classmethod
+    def poll(cls, context):
+        return any(o.type == "MESH" for o in context.selected_objects) or (
+            context.mode == "EDIT_MESH")
+
+    def execute(self, context):
+        editing = context.mode == "EDIT_MESH"
+        if editing:
+            objects = list(context.objects_in_mode)
+            bpy.ops.object.mode_set(mode="OBJECT")
+        elif context.mode == "OBJECT":
+            objects = [o for o in context.selected_objects if o.type == "MESH"]
+        else:
+            self.report({"WARNING"}, "Object Mode veya Edit Mode'a geç")
+            return {"CANCELLED"}
+
+        done, skipped, merged, duplicates, limited = set(), 0, 0, 0, False
+        try:
+            for obj in objects:
+                if obj.data in done:
+                    continue
+                if not obj.data.is_editable:
+                    skipped += 1
+                    continue
+                m, d, l = repair(obj, self)
+                done.add(obj.data)
+                merged, duplicates, limited = merged + m, duplicates + d, limited or l
+        finally:
+            if editing:
+                bpy.ops.object.mode_set(mode="EDIT")
+
+        if not done:
+            self.report({"WARNING"}, "Düzenlenebilir mesh yok")
+            return {"CANCELLED"}
+        text = f"{merged} vertex birleşti, {duplicates} fazla yüz silindi"
+        if limited:
+            text += ", detay bozulmasın diye mesafe düşürüldü"
+        if skipped:
+            text += f", {skipped} bağlı (linked) obje atlandı"
+        self.report({"INFO"}, text)
+        return {"FINISHED"}
+
+
+class WM_OT_merge_duzelt_github(bpy.types.Operator):
+    bl_idname = "wm.merge_duzelt_github"
+    bl_label = "GitHub profilini aç"
+    bl_description = "Tıklayınca tarayıcıda açılır: " + GITHUB_URL
+    bl_options = {"INTERNAL"}
+
+    def execute(self, context):
+        return bpy.ops.wm.url_open(url=GITHUB_URL)
+
+
+class VIEW3D_PT_merge_duzelt(bpy.types.Panel):
+    bl_label = ""  # başlığı draw_header çiziyor, isim tıklanabilsin diye
+    bl_space_type = "VIEW_3D"
+    bl_region_type = "UI"
+    bl_category = "Düzeltici"
+
+    def draw_header(self, context):
+        row = self.layout.row(align=True)
+        row.label(text="Merge Düzeltici by")
+        scale = context.preferences.system.ui_scale
+        if link["scale"] != scale and not bpy.app.timers.is_registered(build_link_icons):
+            bpy.app.timers.register(build_link_icons, first_interval=0.0)
+        if link["icons"] is None or link["scale"] != scale:
+            row.operator("wm.merge_duzelt_github", text=LINK_TEXT, emboss=False)
+            return
+        tiles = row.row(align=True)
+        tiles.ui_units_x = 0.8 * link["count"]  # simge 16, birim 20: her parçaya tam simge kadar yer
+        for i in range(link["count"]):
+            tiles.operator("wm.merge_duzelt_github", text="", emboss=False,
+                           icon_value=link["icons"][str(i)].icon_id)
+
+    def draw(self, context):
+        col = self.layout.column()
+        col.scale_y = 1.5
+        col.operator("mesh.merge_duzelt", icon="AUTOMERGE_ON")
+        self.layout.label(text="Ayarlar: tıkladıktan sonra sol altta")
+
+
+# Blender panelde renkli yazıya izin vermiyor. Mavi yazı, arayüz fontuyla ekran ölçeğine
+# birebir çizilip yan yana simgelere bölünür; ölçek değişince yeniden çizilir.
+link = {"icons": None, "scale": None, "count": 0}
+
+
+def free_link_icons():
+    if link["icons"] is not None:
+        bpy.utils.previews.remove(link["icons"])
+    link.update(icons=None, scale=None, count=0)
+
+
+def build_link_icons():
+    free_link_icons()
+    scale = bpy.context.preferences.system.ui_scale
+    link["scale"] = scale  # hata olursa da tekrar tekrar deneme, düz yazıya düş
+    size = round(16 * scale)
+    blf.size(0, 11 * scale)
+    text_width = round(blf.dimensions(0, LINK_TEXT)[0])
+    count = math.ceil((text_width + 1) / size)
+    width = size * count
+
+    offscreen = gpu.types.GPUOffScreen(width, size)
+    try:
+        with offscreen.bind():
+            frame = gpu.state.active_framebuffer_get()
+            frame.clear(color=(0.0, 0.0, 0.0, 1.0))
+            with gpu.matrix.push_pop(), gpu.matrix.push_pop_projection():
+                gpu.matrix.load_matrix(Matrix.Identity(4))
+                gpu.matrix.load_projection_matrix(Matrix((
+                    (2 / width, 0, 0, -1), (0, 2 / size, 0, -1), (0, 0, -1, 0), (0, 0, 0, 1))))
+                gpu.state.blend_set("ALPHA")
+                blf.color(0, 1.0, 1.0, 1.0, 1.0)
+                blf.position(0, 0, round(4.2 * scale), 0)
+                blf.draw(0, LINK_TEXT)
+                gpu.state.blend_set("NONE")
+            buffer = frame.read_color(0, 0, width, size, 4, 0, "FLOAT")
+    finally:
+        offscreen.free()
+    buffer.dimensions = width * size * 4
+    mask = list(buffer)[::4]
+    line = round(1.5 * scale)  # altı çizili olsun ki link olduğu anlaşılsın
+    for y in range(line, line + max(1, int(scale))):
+        mask[y * width:y * width + text_width] = [1.0] * text_width
+
+    icons = bpy.utils.previews.new()
+    for i in range(count):
+        pixels = []
+        for y in range(size):
+            for a in mask[y * width + i * size:y * width + (i + 1) * size]:
+                pixels += (*(c * a for c in LINK_COLOR), a)  # simgeler premultiplied alpha ister
+        icon = icons.new(str(i))
+        icon.icon_size = (size, size)
+        icon.icon_pixels_float = pixels
+    link.update(icons=icons, count=count)
+    for window in bpy.context.window_manager.windows:
+        for area in window.screen.areas:
+            if area.type == "VIEW_3D":
+                area.tag_redraw()
+
+
+classes = (MESH_OT_merge_duzelt, WM_OT_merge_duzelt_github, VIEW3D_PT_merge_duzelt)
+
+
+def register():
+    for cls in classes:
+        bpy.utils.register_class(cls)
+
+
+def unregister():
+    for cls in reversed(classes):
+        bpy.utils.unregister_class(cls)
+    if bpy.app.timers.is_registered(build_link_icons):
+        bpy.app.timers.unregister(build_link_icons)
+    free_link_icons()
+
+
+if __name__ == "__main__":
+    register()
