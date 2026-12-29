@@ -4,7 +4,7 @@
 bl_info = {
     "name": "BlendToys by @laconleth",
     "author": "@laconleth",
-    "version": (2, 1, 1),
+    "version": (2, 2, 0),
     "blender": (4, 1, 0),
     "location": "3D Viewport > Sidebar (N) > BlendToys",
     "description": "Modelling tools: merge without breaking the shading, select similar parts",
@@ -13,6 +13,8 @@ bl_info = {
 }
 
 import math
+import os
+from concurrent.futures import ThreadPoolExecutor
 
 import blf
 import bmesh
@@ -854,6 +856,268 @@ class MESH_OT_blendtoys_similar(bpy.types.Operator):
         return bool(mode[0]) and any(v.select for f in faces for v in f.verts)
 
 
+CLUSTER = 128  # birlikte hesaplanan nokta sayısı ve öbek büyüklüğü
+LEAF = 12  # yakındaki öbekler bu kadar üçgenlik parçalara bölünerek bakılır
+
+
+def connected_groups(corners, count):
+    """Köşe paylaşan üçgenlere aynı numarayı ver."""
+    label = np.arange(count)
+    while True:
+        low = label[corners].min(axis=1)
+        new = label.copy()
+        for k in range(3):
+            np.minimum.at(new, corners[:, k], low)
+        new = new[new]
+        if (new == label).all():
+            return label[corners[:, 0]]
+        label = new
+
+
+def split_near(points, items, most=CLUSTER):
+    """Yakın olanları en fazla most kadarlık öbeklere ayır."""
+    stack = [items]
+    while stack:
+        items = stack.pop()
+        if len(items) <= most:
+            yield items
+            continue
+        spot = points[items]
+        axis = int(np.ptp(spot, axis=0).argmax())
+        order = items[np.argsort(spot[:, axis], kind="stable")]
+        stack += [order[:len(order) // 2], order[len(order) // 2:]]
+
+
+def clusters_of(points, group):
+    """Büyük parçalar kendi öbeklerinde, küçükler komşularıyla birlikte."""
+    _, number, size = np.unique(group, return_inverse=True, return_counts=True)
+    small = size[number] <= CLUSTER
+    order = np.argsort(number, kind="stable")
+    ends = np.cumsum(size)
+    for n in np.flatnonzero(size > CLUSTER):
+        for items in split_near(points, order[ends[n] - size[n]:ends[n]]):
+            yield items, group[items[0]]
+    if small.any():
+        for items in split_near(points, np.flatnonzero(small)):
+            yield items, -1
+
+
+class Surroundings:
+    """Bir noktanın, kendi parçası dışındaki yüzeylerle ne kadar sarıldığını hesaplar (0: açıkta, 1: tam içeride)."""
+
+    def __init__(self, tri, group):
+        # Ters çevrilmiş parçalar da düzgün sayılsın: hacmi eksi çıkanı çevir
+        _, number = np.unique(group, return_inverse=True)
+        total = np.bincount(number)
+        middle = tri.mean(axis=1)
+        center = np.stack([np.bincount(number, middle[:, k]) / total for k in range(3)], axis=1)
+        local = tri - center[number][:, None]
+        volume = np.bincount(number, np.einsum("ij,ij->i", local[:, 0], np.cross(local[:, 1], local[:, 2])))
+        flip = volume[number] < 0
+        tri = tri.copy()
+        tri[flip] = tri[flip][:, ::-1]
+        self.tri, self.group = tri, group
+        cross = np.cross(tri[:, 1] - tri[:, 0], tri[:, 2] - tri[:, 0]) / 2
+        area = np.linalg.norm(cross, axis=1) + 1e-20
+
+        def outline(lists):
+            order = np.concatenate(lists)
+            start = np.cumsum([0] + [len(i) for i in lists[:-1]])
+            weight = np.add.reduceat(area[order], start)
+            center = np.add.reduceat(middle[order] * area[order][:, None], start) / weight[:, None]
+            number = np.repeat(np.arange(len(lists)), [len(i) for i in lists])
+            reach = np.linalg.norm(tri[order] - center[number][:, None], axis=2).max(axis=1)
+            return center, np.maximum.reduceat(reach, start), np.add.reduceat(cross[order], start)
+
+        tops, owner, leaves, home = [], [], [], []
+        for items, who in clusters_of(middle, group):
+            for leaf in split_near(middle, items, LEAF):
+                leaves.append(leaf)
+                home.append(len(tops))
+            tops.append(items)
+            owner.append(who)
+        self.owner, self.home, self.leaves = np.array(owner), np.array(home), leaves
+        self.top, self.leaf = outline(tops), outline(leaves)
+
+    def around(self, points, group):
+        result = np.zeros(len(points))
+
+        def work(batch):
+            items, owner = batch
+            spot = points[items]
+            center = spot.mean(axis=0)
+            reach = np.linalg.norm(spot - center, axis=1).max()
+
+            def is_far(cells):
+                return np.linalg.norm(cells[0] - center, axis=1) - reach > 2 * cells[1]
+
+            use = self.owner != owner if owner >= 0 else np.ones(len(self.owner), bool)
+            top_far = is_far(self.top)
+            near = (use & ~top_far)[self.home]
+            leaf_far = is_far(self.leaf)
+            total = np.zeros(len(items))
+            for cells, chosen in ((self.top, use & top_far), (self.leaf, near & leaf_far)):
+                away = (cells[0][chosen] - center).astype(np.float32)[None] - (spot - center).astype(np.float32)[:, None]
+                square = np.einsum("nki,nki->nk", away, away)
+                push = cells[2][chosen].astype(np.float32)
+                total += (np.einsum("nki,ki->nk", away, push) / (square * np.sqrt(square))).sum(axis=1)
+            exact = np.flatnonzero(near & ~leaf_far)
+            if len(exact):
+                exact = np.concatenate([self.leaves[n] for n in exact])
+                angle = solid_angles((spot - center).astype(np.float32), (self.tri[exact] - center).astype(np.float32))
+                angle[group[items][:, None] == self.group[exact][None]] = 0
+                total += angle.sum(axis=1)
+            result[items] = total / (4 * math.pi)
+
+        # Yalnızca sayı hesabı, Blender verisine dokunmuyor; o yüzden çekirdeklere bölünebilir
+        with ThreadPoolExecutor(max(1, min(8, (os.cpu_count() or 2) - 2))) as pool:
+            list(pool.map(work, clusters_of(points, group)))
+        return result
+
+
+def solid_angles(points, tri):
+    a, b, c = (tri[None, :, k] - points[:, None] for k in range(3))
+    la, lb, lc = (np.sqrt(np.einsum("nki,nki->nk", v, v)) for v in (a, b, c))
+    top = np.einsum("nki,nki->nk", a, np.cross(b, c))
+    bottom = (la * lb * lc + np.einsum("nki,nki->nk", a, b) * lc
+              + np.einsum("nki,nki->nk", b, c) * la + np.einsum("nki,nki->nk", c, a) * lb)
+    return 2 * np.arctan2(top, bottom)
+
+
+class MESH_OT_blendtoys_interior(bpy.types.Operator):
+    bl_idname = "mesh.blendtoys_interior"
+    bl_label = "Interior Selection"
+    bl_description = "Selects faces hidden inside other parts, so you can delete them. Nothing has to be selected first"
+    bl_options = {"REGISTER", "UNDO"}
+
+    enclosure: FloatProperty(
+        name="Enclosure", default=50.0, min=5.0, max=99.0, precision=0, subtype="PERCENTAGE",
+        description="How much a face must be surrounded to count as inside. "
+                    "Lower it when the outer part has large openings, raise it if visible faces get selected")
+    partial: BoolProperty(
+        name="Include Partly Inside", default=False,
+        description="Also selects faces that are cut by the outer part. Deleting those can leave visible holes")
+    other_objects: BoolProperty(
+        name="Use Other Objects", default=True,
+        description="Also checks against the other visible objects. Off: only parts of the objects being edited")
+
+    @classmethod
+    def poll(cls, context):
+        return context.mode == "EDIT_MESH"
+
+    def draw(self, context):
+        layout = self.layout
+        layout.use_property_split = True
+        layout.use_property_decorate = False
+        layout.prop(self, "enclosure")
+        layout.prop(self, "partial")
+        layout.prop(self, "other_objects")
+
+    def execute(self, context):
+        edited, tris, groups, first = [], [], [], 0
+        in_mode = [o for o in context.objects_in_mode_unique_data if o.type == "MESH"]
+        for obj in in_mode:
+            bm = bmesh.from_edit_mesh(obj.data)
+            for items in (bm.verts, bm.faces):
+                items.index_update()
+            points = to_world(np.array([v.co[:] for v in bm.verts]).reshape(-1, 3), obj.matrix_world)
+            loops = [t for t in bm.calc_loop_triangles() if not t[0].face.hide]
+            corners = np.array([[l.vert.index for l in t] for t in loops], int).reshape(-1, 3)
+            group = weld_groups(points, corners) + first
+            face_group = np.zeros(len(bm.faces), int)
+            face_group[[t[0].face.index for t in loops]] = group
+            first += len(points)
+            edited.append((obj, bm, points, face_group))
+            tris.append(points[corners])
+            groups.append(group)
+        if self.other_objects:
+            depsgraph = context.evaluated_depsgraph_get()
+            for obj in context.visible_objects:
+                if obj.type != "MESH" or obj.mode == "EDIT" or obj.display_type in {"WIRE", "BOUNDS"}:
+                    continue
+                shown = obj.evaluated_get(depsgraph)
+                mesh = shown.to_mesh()
+                mesh.calc_loop_triangles()
+                points = np.empty(len(mesh.vertices) * 3)
+                mesh.vertices.foreach_get("co", points)
+                corners = np.empty(len(mesh.loop_triangles) * 3, np.int32)
+                mesh.loop_triangles.foreach_get("vertices", corners)
+                shown.to_mesh_clear()
+                points = to_world(points.reshape(-1, 3), obj.matrix_world)
+                corners = corners.reshape(-1, 3)
+                tris.append(points[corners])
+                groups.append(weld_groups(points, corners) + first)
+                first += len(points)
+        tris, groups = np.concatenate(tris), np.concatenate(groups)
+        if not len(tris):
+            self.report({"WARNING"}, "No faces to check")
+            return {"CANCELLED"}
+
+        world = Surroundings(tris, groups)
+        size = float(np.ptp(tris.reshape(-1, 3), axis=0).max())
+        limit = self.enclosure / 100
+        count = 0
+        for obj, bm, points, face_group in edited:
+            hits = self.inside_faces(bm, points, face_group, world, limit, size * 1e-5, obj.matrix_world)
+            for items in (bm.faces, bm.edges, bm.verts):
+                for item in items:
+                    item.select = False
+            bm.select_history.clear()
+            bm.faces.ensure_lookup_table()
+            for n in hits:
+                bm.faces[n].select_set(True)
+            count += len(hits)
+        context.tool_settings.mesh_select_mode = (False, False, True)
+        for obj, bm, _, _ in edited:
+            bm.select_mode = {"FACE"}
+            bm.select_flush_mode()
+            if hasattr(bm, "uv_select_sync_valid"):
+                bm.uv_select_sync_valid = False
+            bmesh.update_edit_mesh(obj.data, loop_triangles=False, destructive=False)
+        self.report({"INFO"}, f"{count} interior faces selected" if count else "No interior faces found")
+        return {"FINISHED"}
+
+    def inside_faces(self, bm, points, face_group, world, limit, nudge, matrix):
+        """Ortası ve bütün köşeleri içeride kalan yüzler. partial açıksa birinin içeride olması yeter."""
+        faces = [f for f in bm.faces if not f.hide]
+        if not faces:
+            return []
+        number = np.array([f.index for f in faces])
+        turn = np.array(matrix.to_3x3().inverted_safe())
+        normal = np.array([f.normal[:] for f in faces]) @ turn
+        # Yüzün hemen önüne bak: başka parçaya yapışık yüz içeride, onunla aynı hizadaki yüz dışarıda sayılsın
+        normal *= nudge / np.maximum(np.linalg.norm(normal, axis=1), 1e-20)[:, None]
+        corners = [[v.index for v in f.verts] for f in faces]
+        middle = np.array([points[k].mean(axis=0) for k in corners]) + normal
+        inside = world.around(middle, face_group[number]) > limit
+        check = np.flatnonzero(~inside if self.partial else inside)
+        if len(check):
+            owner = np.concatenate([np.full(len(corners[n]), n) for n in check])
+            spots = points[np.concatenate([corners[n] for n in check])] + normal[owner]
+            spots += (middle[owner] - spots) * 0.03
+            around = world.around(spots, face_group[number[owner]]) > limit
+            if self.partial:
+                inside[owner[around]] = True
+            else:
+                inside[owner[~around]] = False
+        return number[inside].tolist()
+
+
+def to_world(points, matrix):
+    matrix = np.array(matrix)
+    return points @ matrix[:3, :3].T + matrix[:3, 3]
+
+
+def weld_groups(points, corners):
+    """Bağlı parçalar. Merge atılmamış modelde üst üste duran vertexler de bağlı sayılır."""
+    if not len(corners):
+        return np.zeros(0, int)
+    step = max(float(np.ptp(points, axis=0).max()) * 1e-5, 1e-9)
+    _, same = np.unique(np.round(points / step).astype(np.int64), axis=0, return_inverse=True)
+    same = same.reshape(-1)
+    return connected_groups(same[corners], len(points))
+
+
 class WM_OT_blendtoys_github(bpy.types.Operator):
     bl_idname = "wm.blendtoys_github"
     bl_label = "Open GitHub Profile"
@@ -914,8 +1178,9 @@ class VIEW3D_PT_blendtoys_selection(bpy.types.Panel):
         col = self.layout.column()
         col.scale_y = 1.5
         col.operator("mesh.blendtoys_similar", icon="SELECT_SUBTRACT")
+        col.operator("mesh.blendtoys_interior", icon="SELECT_INTERSECT")
         if context.mode != "EDIT_MESH":
-            self.layout.label(text="Select a part in Edit Mode")
+            self.layout.label(text="Works in Edit Mode")
 
 
 def clear_similar_menu():
@@ -931,6 +1196,7 @@ def draw_similar_menu(self, context):
     self.layout.separator()
     self.layout.label(text="Selection Tool")
     self.layout.operator("mesh.blendtoys_similar")
+    self.layout.operator("mesh.blendtoys_interior")
 
 
 # Blender panelde renkli yazıya izin vermiyor. Mavi yazı, arayüz fontuyla ekran ölçeğine
@@ -996,6 +1262,7 @@ def build_link_icons():
 classes = (
     MESH_OT_blendtoys_merge,
     MESH_OT_blendtoys_similar,
+    MESH_OT_blendtoys_interior,
     WM_OT_blendtoys_github,
     VIEW3D_PT_blendtoys,
     VIEW3D_PT_blendtoys_merge,

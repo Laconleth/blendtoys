@@ -3,7 +3,7 @@
 Modelling tools for Blender. Two tools so far:
 
 - **Merge Tool:** merges vertices in one click without breaking the shading
-- **Selection Tool:** finds and selects parts similar to the one you picked
+- **Selection Tool:** selects parts similar to the one you picked, and faces hidden inside other parts
 
 ![Panel](images/panel.png)
 
@@ -49,6 +49,8 @@ Made for Blender 4.1 and newer, tested on 5.0 and 5.3.1.
 
 ## Selection Tool
 
+### Similar Selection
+
 ![Similar Selection](images/selection.png)
 
 1. In Edit Mode, select a face of the part, or the exact faces, edges or vertices you want
@@ -62,6 +64,20 @@ Made for Blender 4.1 and newer, tested on 5.0 and 5.3.1.
 | By UV Island | Compares UV islands instead of connected parts |
 | Vertex, Edge, Face | All three on: selects whole parts. Otherwise: selects only what you had selected, on every similar part |
 
+### Interior Selection
+
+![Interior Selection](images/interior.png)
+
+1. Enter Edit Mode on the object that has the hidden faces. Nothing has to be selected
+2. Click **Interior Selection** in the panel, or at the bottom of the **Shift + G** menu
+3. Check the result, then delete it with **X > Faces**
+
+| Setting | What it does |
+|---|---|
+| Enclosure | How much a face must be surrounded to count as inside. Lower it if hidden faces are missed, raise it if visible faces get selected |
+| Include Partly Inside | Also selects faces cut by the outer part. Deleting those can leave visible holes |
+| Use Other Objects | Also checks against the other visible objects. Turn off to use only the objects being edited |
+
 ## Known limits
 
 **Merge Tool**
@@ -73,6 +89,9 @@ Made for Blender 4.1 and newer, tested on 5.0 and 5.3.1.
 - On an unmerged model a part can be made of loose faces and get selected only partly, so use the Merge Tool first
 - With only Vertex or Edge on, Blender also fills faces whose corners or edges are all selected
 - Complex parts may still be skipped or matched slightly off. The number of skipped parts is shown at the bottom
+- Interior Selection does not count the hollow of a body that has its own inner walls as inside
+- If the body is open, faces inside it can still be seen through the opening, so check before deleting
+- Interior Selection can take a minute on objects with well over 100,000 faces
 
 ## License
 
