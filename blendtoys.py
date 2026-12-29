@@ -2,12 +2,12 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 
 bl_info = {
-    "name": "Merge Düzeltici by @laconleth",
+    "name": "BlendToys by @laconleth",
     "author": "@laconleth",
-    "version": (1, 2, 1),
+    "version": (2, 0, 0),
     "blender": (4, 1, 0),
-    "location": "3D Viewport > N paneli > Düzeltici",
-    "description": "Vertexleri güvenle birleştirir, bozulan gölgelendirmeyi düzeltir",
+    "location": "3D Viewport > N paneli > BlendToys",
+    "description": "Modelleme araçları: güvenli birleştirme ve benzer parça seçimi",
     "doc_url": "https://github.com/Laconleth",
     "category": "Mesh",
 }
@@ -19,13 +19,15 @@ import bmesh
 import bpy
 import bpy.utils.previews
 import gpu
+import numpy as np
 from bpy.props import BoolProperty, FloatProperty
 from mathutils import Matrix
 
 GITHUB_URL = "https://github.com/Laconleth"
 LINK_TEXT = "@laconleth"
 LINK_COLOR = (0.36, 0.64, 1.0)
-MODIFIER_NAME = "Düzeltici Weighted Normal"
+MODIFIER_NAME = "BlendToys Weighted Normal"
+OLD_MODIFIER_NAME = "Düzeltici Weighted Normal"  # 2.0 öncesinde işlenmiş objeler için
 SOURCE_TOLERANCE = math.radians(3)
 STEEP = math.radians(70)
 SOURCE_NAME = "duzeltici_kaynak_normal"  # işlem sırasında kullanılan geçici veri
@@ -268,13 +270,15 @@ def repair(obj, op):
         restore_source_normals(mesh)
 
     if op.weighted:
-        mod = obj.modifiers.get(MODIFIER_NAME) or obj.modifiers.new(MODIFIER_NAME, "WEIGHTED_NORMAL")
+        mod = (obj.modifiers.get(MODIFIER_NAME) or obj.modifiers.get(OLD_MODIFIER_NAME)
+               or obj.modifiers.new(MODIFIER_NAME, "WEIGHTED_NORMAL"))
+        mod.name = MODIFIER_NAME
         mod.keep_sharp = True
     return merged, duplicates + walls, dist < wanted
 
 
-class MESH_OT_merge_duzelt(bpy.types.Operator):
-    bl_idname = "mesh.merge_duzelt"
+class MESH_OT_blendtoys_merge(bpy.types.Operator):
+    bl_idname = "mesh.blendtoys_merge"
     bl_label = "Birleştir ve Düzelt"
     bl_description = "Seçili mesh objelerinin tamamını birleştirir ve gölgelendirmesini düzeltir"
     bl_options = {"REGISTER", "UNDO"}
@@ -353,8 +357,135 @@ class MESH_OT_merge_duzelt(bpy.types.Operator):
         return {"FINISHED"}
 
 
-class WM_OT_merge_duzelt_github(bpy.types.Operator):
-    bl_idname = "wm.merge_duzelt_github"
+def find_parts(bm, uv_layer):
+    """Yüzleri parçalara ayır. uv_layer verilirse UV'si kopuk yerler de ayrı parça sayılır."""
+    todo = {f for f in bm.faces if not f.hide}
+    while todo:
+        stack = [todo.pop()]
+        part = []
+        while stack:
+            face = stack.pop()
+            part.append(face)
+            for loop in face.loops:
+                for other in loop.edge.link_loops:
+                    if other.face not in todo:
+                        continue
+                    if uv_layer and not uv_joined(loop, other, uv_layer):
+                        continue
+                    todo.remove(other.face)
+                    stack.append(other.face)
+        yield part
+
+
+def uv_joined(a, b, uv_layer):
+    a_next, b_next = a.link_loop_next, b.link_loop_next
+    if a.vert != b.vert:
+        b, b_next = b_next, b
+    return ((a[uv_layer].uv - b[uv_layer].uv).length < 1e-5
+            and (a_next[uv_layer].uv - b_next[uv_layer].uv).length < 1e-5)
+
+
+def part_spread(faces, matrix):
+    """Parçanın üç ana yöndeki yayılımı. Dönük ya da aynalı kopyada değişmez."""
+    points = np.array([v.co[:] for v in {v for f in faces for v in f.verts}])
+    points = (points - points.mean(axis=0)) @ matrix.T
+    values = np.linalg.eigvalsh(points.T @ points / len(points))
+    return np.sqrt(np.clip(values, 0, None))
+
+
+class MESH_OT_blendtoys_similar(bpy.types.Operator):
+    bl_idname = "mesh.blendtoys_similar"
+    bl_label = "Similar Selection"
+    bl_description = "Seçili parçanın benzerlerini bulup seçer. Parçanın tek bir yüzü seçili olsa yeter"
+    bl_options = {"REGISTER", "UNDO"}
+
+    area: BoolProperty(
+        name="Area", default=True,
+        description="Açık: yalnızca aynı şekil ve boydaki parçalar. "
+                    "Kapalı: yapısı aynı olan her parça, büyüklüğü farklı olsa da")
+    tolerance: FloatProperty(
+        name="Tolerans", default=2.0, min=0.01, soft_max=20.0, max=100.0, precision=2, subtype="PERCENTAGE",
+        description="Parçaların ölçüsü en fazla bu kadar farklı olabilir. Düşürürsen kalınlığı az farklı olanları da ayırır")
+    uv_islands: BoolProperty(
+        name="UV adasına göre", default=False,
+        description="Bağlı parçalar yerine UV adalarını karşılaştırır")
+
+    @classmethod
+    def poll(cls, context):
+        return context.mode == "EDIT_MESH"
+
+    def draw(self, context):
+        layout = self.layout
+        layout.use_property_split = True
+        layout.use_property_decorate = False
+        layout.prop(self, "area")
+        row = layout.row()
+        row.enabled = self.area
+        row.prop(self, "tolerance")
+        layout.prop(self, "uv_islands")
+
+    def execute(self, context):
+        meshes, parts, sources = [], [], []
+        seen = set()
+        for obj in context.objects_in_mode_unique_data:
+            if obj.type != "MESH" or obj.data in seen:
+                continue
+            seen.add(obj.data)
+            bm = bmesh.from_edit_mesh(obj.data)
+            meshes.append((obj.data, bm))
+            uv_layer = bm.loops.layers.uv.active if self.uv_islands else None
+            matrix = np.array(obj.matrix_world.to_3x3())
+            for faces in find_parts(bm, uv_layer):
+                shape = (len(faces), len({e for f in faces for e in f.edges}),
+                         len({v for f in faces for v in f.verts}))
+                parts.append((faces, shape, matrix))
+                if self.is_source(faces, context.tool_settings.mesh_select_mode):
+                    sources.append((faces, shape, matrix))
+
+        if not sources:
+            self.report({"WARNING"}, "Önce bir parça ya da parçanın bir yüzünü seç")
+            return {"CANCELLED"}
+
+        wanted = {}
+        for faces, shape, matrix in sources:
+            spreads = wanted.setdefault(shape, {})
+            if self.area:
+                spread = part_spread(faces, matrix)
+                spreads[tuple(spread.round(6))] = spread
+        wanted = {shape: np.array(list(s.values())) for shape, s in wanted.items()}
+        found = [faces for faces, shape, matrix in parts
+                 if shape in wanted and (not self.area or self.same_size(
+                     part_spread(faces, matrix), wanted[shape]))]
+        for mesh, bm in meshes:
+            for group in (bm.faces, bm.edges, bm.verts):
+                for item in group:
+                    item.select = False
+            bm.select_history.clear()
+        for faces in found:
+            for face in faces:
+                face.select_set(True)
+        for mesh, bm in meshes:
+            if hasattr(bm, "uv_select_sync_valid"):
+                bm.uv_select_sync_valid = False  # UV penceresi yeni seçimi mesh'ten alsın
+            bmesh.update_edit_mesh(mesh, loop_triangles=False, destructive=False)
+        self.report({"INFO"}, f"{len(found)} parça seçildi")
+        return {"FINISHED"}
+
+    def same_size(self, spread, wanted):
+        gap = np.abs(wanted - spread).max(axis=1)
+        return bool((gap <= self.tolerance / 100 * np.maximum(wanted.max(axis=1), spread.max()) + 1e-6).any())
+
+    @staticmethod
+    def is_source(faces, mode):
+        if any(f.select for f in faces):
+            return True
+        if mode[1] and any(e.select for f in faces for e in f.edges):
+            return True
+        return bool(mode[0]) and any(v.select for f in faces for v in f.verts)
+
+
+class WM_OT_blendtoys_github(bpy.types.Operator):
+    bl_idname = "wm.blendtoys_github"
     bl_label = "GitHub profilini aç"
     bl_description = "Tıklayınca tarayıcıda açılır: " + GITHUB_URL
     bl_options = {"INTERNAL"}
@@ -363,32 +494,73 @@ class WM_OT_merge_duzelt_github(bpy.types.Operator):
         return bpy.ops.wm.url_open(url=GITHUB_URL)
 
 
-class VIEW3D_PT_merge_duzelt(bpy.types.Panel):
+class VIEW3D_PT_blendtoys(bpy.types.Panel):
     bl_label = ""  # başlığı draw_header çiziyor, isim tıklanabilsin diye
     bl_space_type = "VIEW_3D"
     bl_region_type = "UI"
-    bl_category = "Düzeltici"
+    bl_category = "BlendToys"
 
     def draw_header(self, context):
         row = self.layout.row(align=True)
-        row.label(text="Merge Düzeltici by")
+        row.label(text="BlendToys by")
         scale = context.preferences.system.ui_scale
         if link["scale"] != scale and not bpy.app.timers.is_registered(build_link_icons):
             bpy.app.timers.register(build_link_icons, first_interval=0.0)
         if link["icons"] is None or link["scale"] != scale:
-            row.operator("wm.merge_duzelt_github", text=LINK_TEXT, emboss=False)
+            row.operator("wm.blendtoys_github", text=LINK_TEXT, emboss=False)
             return
         tiles = row.row(align=True)
         tiles.ui_units_x = 0.8 * link["count"]  # simge 16, birim 20: her parçaya tam simge kadar yer
         for i in range(link["count"]):
-            tiles.operator("wm.merge_duzelt_github", text="", emboss=False,
+            tiles.operator("wm.blendtoys_github", text="", emboss=False,
                            icon_value=link["icons"][str(i)].icon_id)
+
+    def draw(self, context):
+        pass
+
+
+class VIEW3D_PT_blendtoys_merge(bpy.types.Panel):
+    bl_label = "Merge Tool"
+    bl_parent_id = "VIEW3D_PT_blendtoys"
+    bl_space_type = "VIEW_3D"
+    bl_region_type = "UI"
+    bl_category = "BlendToys"
 
     def draw(self, context):
         col = self.layout.column()
         col.scale_y = 1.5
-        col.operator("mesh.merge_duzelt", icon="AUTOMERGE_ON")
+        col.operator("mesh.blendtoys_merge", icon="AUTOMERGE_ON")
         self.layout.label(text="Ayarlar: tıkladıktan sonra sol altta")
+
+
+class VIEW3D_PT_blendtoys_selection(bpy.types.Panel):
+    bl_label = "Selection Tool"
+    bl_parent_id = "VIEW3D_PT_blendtoys"
+    bl_space_type = "VIEW_3D"
+    bl_region_type = "UI"
+    bl_category = "BlendToys"
+
+    def draw(self, context):
+        col = self.layout.column()
+        col.scale_y = 1.5
+        col.operator("mesh.blendtoys_similar", icon="SELECT_SUBTRACT")
+        if context.mode != "EDIT_MESH":
+            self.layout.label(text="Edit Mode'da bir parça seç")
+
+
+def clear_similar_menu():
+    """Eklentinin menüye koyduğu her satırı kaldırır, eski kopyadan kalan varsa onu da."""
+    menu = bpy.types.VIEW3D_MT_edit_mesh_select_similar
+    for draw in list(menu._dyn_ui_initialize()):
+        if getattr(draw, "__name__", "") == draw_similar_menu.__name__:
+            menu.remove(draw)
+
+
+def draw_similar_menu(self, context):
+    """Edit Mode'daki Shift+G menüsünün altına eklenir."""
+    self.layout.separator()
+    self.layout.label(text="Selection Tool")
+    self.layout.operator("mesh.blendtoys_similar")
 
 
 # Blender panelde renkli yazıya izin vermiyor. Mavi yazı, arayüz fontuyla ekran ölçeğine
@@ -451,15 +623,25 @@ def build_link_icons():
                 area.tag_redraw()
 
 
-classes = (MESH_OT_merge_duzelt, WM_OT_merge_duzelt_github, VIEW3D_PT_merge_duzelt)
+classes = (
+    MESH_OT_blendtoys_merge,
+    MESH_OT_blendtoys_similar,
+    WM_OT_blendtoys_github,
+    VIEW3D_PT_blendtoys,
+    VIEW3D_PT_blendtoys_merge,
+    VIEW3D_PT_blendtoys_selection,
+)
 
 
 def register():
     for cls in classes:
         bpy.utils.register_class(cls)
+    clear_similar_menu()
+    bpy.types.VIEW3D_MT_edit_mesh_select_similar.append(draw_similar_menu)
 
 
 def unregister():
+    clear_similar_menu()
     for cls in reversed(classes):
         bpy.utils.unregister_class(cls)
     if bpy.app.timers.is_registered(build_link_icons):
