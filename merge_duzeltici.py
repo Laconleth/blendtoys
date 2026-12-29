@@ -4,7 +4,7 @@
 bl_info = {
     "name": "Merge Düzeltici by @laconleth",
     "author": "@laconleth",
-    "version": (1, 2, 0),
+    "version": (1, 2, 1),
     "blender": (4, 1, 0),
     "location": "3D Viewport > N paneli > Düzeltici",
     "description": "Vertexleri güvenle birleştirir, bozulan gölgelendirmeyi düzeltir",
@@ -119,7 +119,9 @@ def islands(bm):
 
 
 def fix_normals(bm):
-    """Yönleri tutarlı yap. Açık parçalarda çoğunluğun eski yönünü koru."""
+    """Yönleri tutarlı yap. Açık parçalarda çoğunluğun eski yönünü koru.
+
+    Yönü değişen yüzleri döndürür."""
     bm.normal_update()
     old = {f: f.normal.copy() for f in bm.faces}
     bmesh.ops.recalc_face_normals(bm, faces=bm.faces[:])
@@ -129,6 +131,7 @@ def fix_normals(bm):
             if sum(f.normal.dot(old[f]) * f.calc_area() for f in island) < 0:
                 bmesh.ops.reverse_faces(bm, faces=island)
     bm.normal_update()
+    return {f for f in bm.faces if f.normal.dot(old[f]) < 0}
 
 
 def store_source_normals(mesh):
@@ -149,7 +152,7 @@ def restore_source_normals(mesh):
     mesh.normals_split_custom_set(list(zip(values[::3], values[1::3], values[2::3])))
 
 
-def source_sharp_edges(bm, layer, guess, imported, untouched):
+def source_sharp_edges(bm, layer, guess, imported, untouched, reversed_faces):
     """Orijinal gölgelendirmede iki yanı farklı görünen kenarlar keskindir.
 
     Üç durumda parça güvenilir bilgi taşımaz, yüzleri ikinci değerde döner ve açıya bakılır:
@@ -160,7 +163,10 @@ def source_sharp_edges(bm, layer, guess, imported, untouched):
     yani henüz birleştirilmemiş; böyle modelde yumuşak dik köşe bilerek yapılmıştır."""
     normals = {}
     for face in bm.faces:
-        flip = -1.0 if sum(l[layer].dot(face.normal) for l in face.loops) < 0 else 1.0
+        # Yalnızca bizim çevirdiğimiz yüzde yönü düzelt. Çevirmediğimiz yüzde normal yüzeye
+        # ters bakıyorsa model öyle yapılmıştır, dokunursak olmayan bir keskinlik doğar
+        flip = -1.0 if face in reversed_faces and sum(
+            l[layer].dot(face.normal) for l in face.loops) < 0 else 1.0
         for loop in face.loops:
             normals[loop] = loop[layer] = loop[layer] * flip
 
@@ -226,13 +232,14 @@ def repair(obj, op):
         duplicates, walls = weld(bm, dist, op.remove_duplicates, op.remove_walls)
         merged = before - len(bm.verts)
 
+        reversed_faces = set()
         if op.recalc_normals:
-            fix_normals(bm)
+            reversed_faces = fix_normals(bm)
         bm.normal_update()
 
         layer = bm.loops.layers.float_vector.get(SOURCE_NAME)
         source_sharp, unknown = source_sharp_edges(
-            bm, layer, guess, imported, imported and merged > 0) if layer else (set(), set())
+            bm, layer, guess, imported, imported and merged > 0, reversed_faces) if layer else (set(), set())
         if not op.from_source:
             unknown = set(bm.faces)
 

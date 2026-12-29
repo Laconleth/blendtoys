@@ -20,7 +20,7 @@ Blender'da **Merge by Distance** sonrası bozulan gölgelendirmeyi tek tuşla d�
 3. Sağ üstteki oktan **Install from Disk** de ve zip'i seç
 4. **Merge Düzeltici by @laconleth** tikli değilse tikle
 
-Blender 4.1 ve üstü için yazıldı, 5.0'da test edildi.
+Blender 4.1 ve üstü için yazıldı, 5.0 ve 5.3.1'de denendi.
 
 ## Kullanım
 
