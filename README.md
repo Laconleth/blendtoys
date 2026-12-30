@@ -60,8 +60,9 @@ Made for Blender 4.1 and newer, tested on 5.0 and 5.3.1.
 | Setting | What it does |
 |---|---|
 | Area | On: only parts with the same shape and size. Off: every part with the same structure, even if the size differs |
-| Tolerance | How much the size may differ. Lower it to tell apart parts of slightly different thickness |
+| Tolerance | How much the size may differ. Lower it to tell apart parts of slightly different thickness. Exact copies are found at any value |
 | By UV Island | Compares UV islands instead of connected parts |
+| Within Same Part | Also selects matching places on the selected part itself, like the opposite end of a bar. Done by itself when no other similar part is found. Has no effect when Vertex, Edge and Face are all on |
 | Vertex, Edge, Face | All three on: selects whole parts. Otherwise: selects only what you had selected, on every similar part |
 
 ### Interior Selection

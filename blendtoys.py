@@ -4,7 +4,7 @@
 bl_info = {
     "name": "BlendToys by @laconleth",
     "author": "@laconleth",
-    "version": (2, 2, 0),
+    "version": (2, 2, 1),
     "blender": (4, 1, 0),
     "location": "3D Viewport > Sidebar (N) > BlendToys",
     "description": "Modelling tools: merge without breaking the shading, select similar parts",
@@ -671,6 +671,123 @@ def carry_selection(a, b, axes, groups, turn=None):
     return carry_by_surface(a, b, turn, groups)
 
 
+def selected_patches(faces, groups):
+    """Seçimi bitişik yüz öbeklerine ayır. Yüzü seçilmemiş kenar ve vertexlerde çevresindeki yüzler alınır."""
+    verts, edges, picked = groups
+    inside, todo = set(faces), set(picked)
+    covered = {i for f in picked for i in (*f.verts, *f.edges)}
+    loose = [e for e in edges if e not in covered]
+    covered.update(v for e in loose for v in e.verts)
+    for item in loose + [v for v in verts if v not in covered]:
+        todo.update(f for f in item.link_faces if f in inside)
+    for first in sorted(todo, key=lambda f: f.index):
+        if first not in todo:
+            continue
+        todo.remove(first)
+        patch, stack = [], [first]
+        while stack:
+            face = stack.pop()
+            patch.append(face)
+            for edge in face.edges:
+                for other in edge.link_faces:
+                    if other in todo:
+                        todo.remove(other)
+                        stack.append(other)
+        yield patch
+
+
+def bend(face, other):
+    """İki komşu yüz arasındaki açı. Dışa ve içe kıvrım ayrı sayılır."""
+    angle = face.normal.angle(other.normal, 0.0)
+    outward = (other.calc_center_median() - face.calc_center_median()).dot(face.normal) <= 0
+    return angle if outward else -angle
+
+
+def walk_patch(patch, inside, start_a, start_b, flip):
+    """patch'i start_b'den başlayarak parçanın başka bir yerine yüz yüz oturt. Oturmuyorsa None."""
+    verts, edges, faces = {}, {}, {start_a.face: start_b.face}
+    stack = [(start_a, start_b, flip)]
+    while stack:
+        la, lb, flip = stack.pop()
+        if len(la.face.verts) != len(lb.face.verts):
+            return None
+        for _ in la.face.verts:
+            ends = (lb.link_loop_next.vert, lb.vert) if flip else (lb.vert, lb.link_loop_next.vert)
+            for va, vb in zip((la.vert, la.link_loop_next.vert), ends):
+                if verts.setdefault(va, vb) != vb:
+                    return None
+            if edges.setdefault(la.edge, lb.edge) != lb.edge:
+                return None
+            oa = [l for l in la.edge.link_loops if l != la and l.face in inside]
+            ob = [l for l in lb.edge.link_loops if l != lb and l.face in inside]
+            if len(oa) != len(ob):
+                return None
+            if len(oa) == 1:
+                oa, ob = oa[0], ob[0]
+                # Komşu yüzle açısı da tutmalı, yoksa düz bir yüz her yere uyar
+                if abs(bend(la.face, oa.face) - bend(lb.face, ob.face)) > 0.2:
+                    return None
+                if oa.face in patch:
+                    if oa.face not in faces:
+                        faces[oa.face] = ob.face
+                        stack.append((oa, ob, verts[oa.vert] != ob.vert))
+                    elif faces[oa.face] != ob.face:
+                        return None
+            la, lb = la.link_loop_next, lb.link_loop_prev if flip else lb.link_loop_next
+    if len(set(faces.values())) != len(patch) or len(set(verts.values())) != len(verts):
+        return None
+    return verts, edges, faces
+
+
+def repeats_of(patch, faces, matrix, limit, any_size):
+    """Aynı parçanın içinde patch ile aynı olan öbür yerler. Her biri için karşılıkları verir."""
+    patch, inside = set(patch), set(faces)
+    if len(patch) * 2 > len(inside):
+        return
+    def outline(face):
+        points = np.array([v.co[:] for v in face.verts]) @ matrix.T
+        return float(np.linalg.norm(points - np.roll(points, 1, axis=0), axis=1).sum())
+
+    around = {f: outline(f) for f in inside}
+    def alike(face):
+        return [f for f in faces if len(f.verts) == len(face.verts)
+                and (any_size or abs(around[f] - around[face]) <= 2 * limit * max(around[f], around[face]) + 1e-6)]
+
+    first = max(sorted(patch, key=lambda f: f.index), key=lambda f: (len(f.verts), around[f]))
+    start = first.loops[0]
+    order, budget = None, max(20 * len(inside), 200000)
+    seen = {frozenset(patch)}
+    for face in sorted(alike(first), key=lambda f: f.index):
+        good = {}  # aynı yüzden başlayan birden çok yer olabilir
+        for loop in face.loops:
+            for flip in (False, True):
+                budget -= len(patch)
+                maps = walk_patch(patch, inside, start, loop, flip)
+                place = maps and frozenset(maps[2].values())
+                if maps is None or place in seen:
+                    continue
+                if order is None:
+                    order = list(maps[0])
+                    source = np.array([v.co[:] for v in order]) @ matrix.T
+                    source -= source.mean(axis=0)
+                    size = np.linalg.norm(source, axis=1).max()
+                target = np.array([maps[0][v].co[:] for v in order]) @ matrix.T
+                target -= target.mean(axis=0)
+                other = np.linalg.norm(target, axis=1).max()
+                if any_size:
+                    target *= size / max(other, 1e-20)
+                error = fit_error(source, target)
+                if error > limit * max(size, 0 if any_size else other) + 1e-6:
+                    continue
+                if place not in good or error < good[place][0] - 1e-7:
+                    good[place] = error, maps
+        seen.update(good)
+        for _, maps in good.values():
+            yield maps
+        if budget < 0:
+            return
+
+
 def shape_of(part, shapes):
     if id(part) not in shapes:
         shapes[id(part)] = PartShape(part[0], part[2])
@@ -693,6 +810,10 @@ class MESH_OT_blendtoys_similar(bpy.types.Operator):
     uv_islands: BoolProperty(
         name="By UV Island", default=False,
         description="Compares UV islands instead of connected parts")
+    same_part: BoolProperty(
+        name="Within Same Part", default=False,
+        description="Also selects matching places on the selected part itself, like the opposite end of a bar. "
+                    "Always done when no other similar part is found")
     use_vert: BoolProperty(
         name="Vertex", default=True,
         description="Select the matching vertices on every similar part. With all three on, whole parts are selected")
@@ -716,6 +837,9 @@ class MESH_OT_blendtoys_similar(bpy.types.Operator):
         row.enabled = self.area
         row.prop(self, "tolerance")
         layout.prop(self, "uv_islands")
+        row = layout.row()
+        row.enabled = not (self.use_vert and self.use_edge and self.use_face)
+        row.prop(self, "same_part")
         col = layout.column(heading="Select")
         col.prop(self, "use_vert")
         col.prop(self, "use_edge")
@@ -769,13 +893,14 @@ class MESH_OT_blendtoys_similar(bpy.types.Operator):
                 if match:
                     found.append(match)
         count = len(found) + sum(map(len, sources.values()))
+        repeats = 0
 
         if all(kinds):
             chosen = [f for group in sources.values() for faces, _, _ in group for f in faces]
             chosen += [f for _, part, _ in found for f in part[0]]
             failed = 0
         else:
-            chosen, failed = self.matching_items(sources, found, kinds, shapes)
+            chosen, failed, repeats = self.matching_items(sources, found, kinds, shapes)
             if not chosen:
                 self.report({"WARNING"}, "Nothing of the chosen type is selected")
                 return {"FINISHED"}
@@ -798,7 +923,10 @@ class MESH_OT_blendtoys_similar(bpy.types.Operator):
         if failed:
             self.report({"WARNING"}, f"{count - failed} parts selected, {failed} skipped: could not match their layout")
         else:
-            self.report({"INFO"}, f"{count} parts selected")
+            text = f"{count} parts selected" if count > 1 or not repeats else ""
+            if repeats:
+                text += (", " if text else "") + f"{repeats} matching places found on the same part"
+            self.report({"INFO"}, text)
         return {"FINISHED"}
 
     def same_surface(self, part, sources, shapes):
@@ -820,14 +948,28 @@ class MESH_OT_blendtoys_similar(bpy.types.Operator):
                     return source, part, turn
         return None
 
-    @staticmethod
-    def matching_items(sources, found, kinds, shapes):
+    def matching_items(self, sources, found, kinds, shapes):
         """Kaynakta seçili olanlar ve benzer parçalardaki karşılıkları."""
         def selected(faces):
             groups = ({v for f in faces for v in f.verts}, {e for f in faces for e in f.edges}, faces)
             return [[i for i in group if i.select] if on else [] for on, group in zip(kinds, groups)]
 
         picked = {id(source): selected(source[0]) for group in sources.values() for source in group}
+        repeats = 0
+        if self.same_part or not found:
+            limit = self.tolerance / 100 if self.area else 0.02
+            for source in (source for group in sources.values() for source in group):
+                faces, _, matrix = source
+                groups = picked[id(source)]
+                extra = [[], [], []]
+                for patch in selected_patches(faces, groups):
+                    for maps in repeats_of(patch, faces, matrix, limit, not self.area):
+                        new = [[table[i] for i in items if i in table] for table, items in zip(maps, groups)]
+                        if any(not i.select for items in new for i in items):
+                            repeats += 1
+                        for old, more in zip(extra, new):
+                            old += more
+                picked[id(source)] = [list(dict.fromkeys(old + more)) for old, more in zip(groups, extra)]
         chosen = [item for groups in picked.values() for items in groups for item in items]
         failed = 0
         for source, part, turn in found:
@@ -839,7 +981,7 @@ class MESH_OT_blendtoys_similar(bpy.types.Operator):
                 failed += 1
                 continue
             chosen += items
-        return chosen, failed
+        return chosen, failed, repeats
 
     def nearest_size(self, spread, wanted):
         gap = np.abs(wanted - spread).max(axis=1)
